@@ -123,7 +123,9 @@ app.onEvent(event => {
       result = JSON.stringify({ choices: [{ message: { content: JSON.stringify({ edits }) }, finish_reason: 'stop' }] });
     } else if (body.stream) {
       type = 'text/event-stream';
-      const interrupted = system.includes('AutopilotBeatResumeContract') && requests.filter(r => r.body.stream && r.body.messages[0].content.includes('AutopilotBeatResumeContract')).length === 2;
+      const resumeAttempt = system.includes('AutopilotBeatResumeContract')
+        ? requests.filter(r => r.body.stream && r.body.messages[0].content.includes('AutopilotBeatResumeContract')).length : 0;
+      const interrupted = resumeAttempt === 2 || resumeAttempt === 3;
       result = 'data: ' + JSON.stringify({ choices: [{ delta: { content: interrupted ? '未完成的节拍' : content ? JSON.stringify(content) : generateAutoRevisionDraft ? autoRevisionDraft : novelProse }, finish_reason: interrupted ? null : 'stop' }] }) + '\n\n';
       result += interrupted ? 'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n' : 'data: [DONE]\n\n';
     } else {
@@ -421,7 +423,10 @@ try {
   assert.equal(recoveredBeat.saved, novelProse, 'a truncated stream never becomes saved正文');
   assert.equal(recoveredBeat.content, [novelProse,novelProse,novelProse].join('\n\n'));
   assert.equal(recoveredBeat.status, 'complete');
-  assert.equal(requests.filter(r=>r.body.stream&&r.body.messages[0].content.includes('AutopilotBeatResumeContract')).length, 4, 'resume skips the first completed beat');
+  const resumedRequests = requests.filter(r => r.body.stream && r.body.messages[0].content.includes('AutopilotBeatResumeContract'));
+  assert.equal(resumedRequests.length, 5, 'resume skips the first completed beat after the second beat exhausts its retry');
+  assert.ok(resumedRequests[2].body.max_tokens > resumedRequests[1].body.max_tokens);
+  assert.deepEqual(resumedRequests[2].body.messages, resumedRequests[1].body.messages);
   const scopeStart = requests.length;
   await app.evaluate(`(async()=>{
     const {AutopilotEngine}=await import('/src/services/novel/autopilot-engine.ts');

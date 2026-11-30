@@ -13,6 +13,7 @@ import type {
 } from '@/types';
 import type { StoryNode } from '@/types/narrative';
 import { StoryTreeService, type CreateNodeParams } from '@/services/novel/story-tree';
+import { NarrativeRepository } from '@/services/novel/narrative-repository';
 import { getNovelChapters } from '@/services/novel/writing-context';
 
 const generateId = () => crypto.randomUUID?.() ?? `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -186,6 +187,12 @@ export const useProjectStore = create<ProjectState>()(
       },
 
       updateChapter: (projectId, chapterId, updates) => {
+        const project = get().projects.find(p => p.id === projectId && p.type === 'novel');
+        const metadata = project?.metadata as NovelMetadata | undefined;
+        if (updates.content !== undefined && metadata && !metadata.storyNodes?.some(node => node.id === chapterId)) {
+          const before = metadata.chapters.find(chapter => chapter.id === chapterId)?.content;
+          if (before) new NarrativeRepository(projectId).rememberChapterBeforeEdit(chapterId, before, updates.content);
+        }
         set((s) => ({
           projects: s.projects.map((p) => {
             if (p.id !== projectId || p.type !== 'novel') return p;
@@ -366,6 +373,15 @@ export const useProjectStore = create<ProjectState>()(
       },
 
       setStoryNodes: (projectId, nodes) => {
+        const project = get().projects.find(p => p.id === projectId && p.type === 'novel');
+        if (project) {
+          const previous = new Map(getNovelChapters(project.metadata as NovelMetadata).map(chapter => [chapter.id, chapter.content]));
+          const repo = new NarrativeRepository(projectId);
+          for (const node of nodes) {
+            const before = previous.get(node.id);
+            if (node.nodeType === 'chapter' && before) repo.rememberChapterBeforeEdit(node.id, before, node.content ?? '');
+          }
+        }
         set((s) => ({
           projects: s.projects.map((p) => {
             if (p.id !== projectId || p.type !== 'novel') return p;

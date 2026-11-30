@@ -69,7 +69,7 @@ try {
       pages.push({ category, label: tab.label });
     }
   }
-  assert.equal(pages.length, 14); steps.push('All 14 retained workbench pages render in the actual executable with real saved novel data.');
+  assert.equal(pages.length, 16); steps.push('All 16 workbench pages render in the actual executable with real saved novel data.');
   await app.nativeTextButton('阅读模式');
   await app.waitFor('!!document.querySelector("h2")', 'reader');
   for (let i = 0; i < manuscript.length; i++) await keypress('ArrowLeft');

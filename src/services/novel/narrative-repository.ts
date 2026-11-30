@@ -25,6 +25,7 @@ import type {
 import type { AutopilotState, CircuitBreakerState } from '@/types/pipeline';
 import type { AuthorPlotOutline, WritingReferences } from './writing-context';
 import type { NovelReference } from './novel-reference';
+import { textFingerprint } from './writing-context';
 
 // --- Storage Keys ---
 
@@ -46,14 +47,15 @@ function load<T>(storageKey: string, fallback: T): T {
   }
 }
 
-function save<T>(storageKey: string, data: T): void {
+function save<T>(storageKey: string, data: T): boolean {
   try {
     localStorage.setItem(storageKey, JSON.stringify(data));
   } catch (err) {
     console.warn(`NarrativeRepository: failed to save ${storageKey}`, err);
-    return;
+    return false;
   }
   if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(CHANGE_EVENT, { detail: storageKey }));
+  return true;
 }
 
 // ============================================================================
@@ -411,8 +413,28 @@ export class NarrativeRepository {
     return load<T>(key(this.novelId, suffix), fallback);
   }
 
-  saveCustomData<T>(suffix: string, data: T): void {
-    save(key(this.novelId, suffix), data);
+  saveCustomData<T>(suffix: string, data: T): boolean {
+    return save(key(this.novelId, suffix), data);
+  }
+
+  rememberChapterBeforeEdit(chapterId: string, before: string, after: string): void {
+    if (!before.trim() || before === after) return;
+    const suffix = 'chapter-edit-baseline:' + chapterId;
+    if (this.loadCustomData<string | null>(suffix, null) === null) {
+      this.saveCustomData(suffix, before);
+    }
+  }
+
+  loadChapterEditBaseline(chapterId: string, current: string): string | undefined {
+    const baseline = this.loadCustomData<string | null>('chapter-edit-baseline:' + chapterId, null);
+    if (baseline !== null) return baseline && baseline !== current ? baseline : undefined;
+    const backup = this.loadCustomData<{ before: string; afterFingerprint: string } | null>('chapter-revision:' + chapterId, null);
+    if (backup?.afterFingerprint === textFingerprint(current) && backup.before !== current) return backup.before;
+  }
+
+  saveChapterRevisionBackup(chapterId: string, before: string, after: string): boolean {
+    return !before || before === after || this.saveCustomData('chapter-revision:' + chapterId,
+      { before, afterFingerprint: textFingerprint(after), timestamp: new Date().toISOString() });
   }
 
   // --- Global Plan ---

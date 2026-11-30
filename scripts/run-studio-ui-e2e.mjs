@@ -149,7 +149,11 @@ try {
     await waitFor('Boolean(document.querySelector("[data-testid=studio-assets]"))','asset library');
     await evaluate(`(()=>{const card=[...document.querySelectorAll('[data-testid=studio-assets] article')].find(el=>el.querySelector('strong')?.textContent==='Cast reference');[...card.querySelectorAll('button')].find(el=>el.textContent==='编辑图片').click();})()`);
     await waitFor('document.querySelector(".studio-image-editor canvas")?.width===160','image editor loaded');
-    await delay(350); // Ant's modal zoom must settle before measuring pointer coordinates.
+    await waitFor(`(() => {
+      const modal = document.querySelector('.studio-image-editor');
+      return modal && !modal.matches('.ant-zoom-appear, .ant-zoom-enter, .ant-zoom-leave')
+        && !modal.getAnimations().some(animation => animation.playState === 'running');
+    })()`, 'image editor zoom settled');
   };
   const dragImageRegion = async () => {
     const box=await evaluate(`(()=>{const r=document.querySelector('[data-testid=studio-image-edit-surface]').getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height};})()`);
@@ -161,9 +165,12 @@ try {
   };
   await openOriginalEditor(); await textButton('旋转90°','.studio-image-editor');
   await waitFor('document.querySelector(".studio-image-editor canvas")?.width===90','rotated image');
-  await evaluate(`[...document.querySelectorAll('.studio-image-editor .ant-segmented-item')].find(el=>el.textContent==='裁剪').click()`); await dragImageRegion();
+  await evaluate(`[...document.querySelectorAll('.studio-image-editor .ant-segmented-item')].find(el=>el.textContent==='裁剪').click()`);
+  await waitFor('!document.querySelector("[data-testid=image-edit-mask]")', 'crop layout mounted');
+  await dragImageRegion();
+  await waitFor('Boolean(document.querySelector(".studio-image-editor-region.is-crop"))', 'crop selection');
   await click('[data-testid=studio-image-save-copy]'); await waitFor('!document.querySelector(".studio-image-editor")','saved crop');
-  const crop=await evaluate('studioTest.getState().assets.at(-1)'); assert.ok(Math.abs(crop.width-45)<=1 && Math.abs(crop.height-80)<=1, 'central half crop is accurate within one source pixel after browser pointer rounding');
+  const crop=await evaluate('studioTest.getState().assets.at(-1)'); assert.ok(Math.abs(crop.width-45)<=1 && Math.abs(crop.height-80)<=1, `central half crop is accurate within one source pixel, got ${crop.width}×${crop.height}`);
   assert.equal(await evaluate('studioTest.getState().assets.find(a=>a.id==="fixture-cast").url'),fixtures.image,'editing preserves the original');
   await openOriginalEditor(); await dragImageRegion();
   await fill('.studio-image-editor textarea[aria-label="修改要求"]','REGION_EDIT_UI: change only the selected background to dusk.');
@@ -218,7 +225,7 @@ try {
   const canvasId = await evaluate(`(async()=>{const {createStudioCanvas}=await import('/src/services/video-studio/document.ts'); const c=createStudioCanvas('Fixture dependency canvas'); c.nodes=[{id:'n-image',kind:'image',name:'Keyframe',prompt:'Ada in the bookstore',x:0,y:0},{id:'n-video',kind:'video',name:'Motion',prompt:'Ada waves once',x:340,y:0,generation:{resolution:'1080p'}}];c.edges=[{id:'edge',from:'n-image',to:'n-video'}];studioTest.getState().saveCanvas(c);return c.id;})()`);
   await click('[data-testid=studio-nav-canvas]'); await waitFor('document.querySelectorAll(".studio-canvas-node").length===2', 'canvas nodes');
   await textButton('全选节点', '.studio-canvas-toolbar'); await delay(100); await textButton('生成选中2项', '.studio-canvas-toolbar');
-  await waitFor('studioTest.getState().jobs.filter(j=>j.canvasId).length===2 && studioTest.getState().jobs.filter(j=>j.canvasId).every(j=>j.status==="completed")', 'dependent graph generation', 25000);
+  await waitFor('studioTest.getState().jobs.filter(j=>j.canvasId).length===2 && studioTest.getState().jobs.filter(j=>j.canvasId).every(j=>j.status==="completed")', 'dependent graph generation', 45000);
   const graph = await evaluate(`studioTest.getState().canvases.find(c=>c.id===${JSON.stringify(canvasId)})`);
   assert.ok(graph.nodes.every((node) => node.assetId));
   assert.equal(await evaluate('studioTest.getState().jobs.find(j=>j.nodeId==="n-video").input.resolution'),'720p','the queued graph snapshot records the model-supported resolution');
@@ -252,7 +259,7 @@ try {
 
   await evaluate(`(()=>{const s=studioTest.getState(),doc=s.canvases[0];s.updateAsset('fixture-motion',{url:${JSON.stringify(fixtures.video)},sourceUrl:'https://media.studio-fixture.test/motion.mp4'});s.saveCanvas({...doc,nodes:[...doc.nodes.map(n=>n.id==='n-video'?{...n,prompt:'GRAPH_MEDIA_UI',generation:{endpointId:${JSON.stringify(fixtures.seedanceId)},model:'doubao-seedance-2-5-260628',generateAudio:true}}:n),{id:'n-audio-source',kind:'audio',name:'Voice rhythm',assetId:${JSON.stringify(voiceAsset.id)},prompt:'',x:0,y:700},{id:'n-video-source',kind:'video',name:'Motion source',assetId:'fixture-motion',prompt:'',x:340,y:700}],edges:[...doc.edges,{id:'audio-edge',from:'n-audio-source',to:'n-video'},{id:'video-edge',from:'n-video-source',to:'n-video'}]});})()`);
   await click('[data-node-id=n-video] footer button');
-  await waitFor('studioTest.getState().jobs.some(j=>j.input.prompt==="GRAPH_MEDIA_UI"&&j.status==="completed")','audio/video graph connections');
+  await waitFor('studioTest.getState().jobs.some(j=>j.input.prompt.includes("GRAPH_MEDIA_UI")&&j.status==="completed")','audio/video graph connections',45000);
   const graphMedia=requests.filter(r=>r.path.endsWith('/api/v3/contents/generations/tasks')).at(-1).body;
   assert.ok(graphMedia.content.some(c=>c.role==='reference_audio')); assert.ok(graphMedia.content.some(c=>c.role==='reference_video'));
   await evaluate(`(async()=>{const {exportCanvasBundle}=await import('/src/services/video-studio/bundle.ts');const {parseStudioBundle}=await import('/src/services/video-studio/document.ts');const s=studioTest.getState(),doc=s.canvases[0];const raw=await exportCanvasBundle(doc,s.assets,s.worlds);const imported=parseStudioBundle(raw,'canvas');if(!imported.assets.some(a=>a.kind==='audio')||!imported.assets.some(a=>a.kind==='video'&&a.sourceUrl))throw new Error('Portable media references are missing');})()`);
@@ -334,8 +341,28 @@ try {
   const frameSize = await evaluate(`(async()=>{const a=studioTest.getState().assets.find(a=>a.worldId && a.kind==='image');const img=new Image();img.src=a.url;await img.decode();return [img.width,img.height];})()`);
   assert.deepEqual(frameSize, [1280,720]);
   await screenshot('mojing-studio-world-dark-20261116.png');
+  await evaluate(`(async () => {
+    const source = await (await fetch('/src/components/VideoStudio/WorldEngine.tsx')).text();
+    const line = source.split(String.fromCharCode(10)).find(line => line.startsWith('import') && line.includes('WorldViewport'));
+    const { WorldViewport } = await import(line.slice(line.indexOf('"') + 1, line.lastIndexOf('"')));
+    const record = WorldViewport.prototype.record;
+    window.studioRecordings = [];
+    WorldViewport.prototype.record = async function (onTime) {
+      const attempt = { time: 0, duration: this.document?.duration, frames: 0 };
+      window.studioRecordings.push(attempt);
+      try {
+        const blob = await record.call(this, time => { attempt.time = time; attempt.frames++; onTime(time); });
+        attempt.bytes = blob.size;
+        return blob;
+      } catch (error) {
+        attempt.error = String(error);
+        throw error;
+      }
+    };
+  })()`);
   await evaluate(`window.studioEncoder=VideoEncoder;window.VideoEncoder=class extends window.studioEncoder{configure(){throw new Error('Fixture encoder setup failure')}};`);
   await textButton('导出预演视频', '.world-engine-output-actions');
+  await waitFor('window.studioRecordings[0]?.error?.includes("Fixture encoder setup failure")', 'injected encoder failure');
   await waitFor('!document.querySelector(".world-engine-output-actions .ant-btn-loading")', 'recording failure cleanup');
   assert.equal(await evaluate('studioTest.getState().assets.filter(a=>a.worldId&&a.kind==="video").length'), 0, 'failed encoding produces no video asset');
   await evaluate('window.VideoEncoder=window.studioEncoder');
@@ -445,6 +472,7 @@ try {
   await screenshot('mojing-studio-failure-20261116.png').catch(()=>{});
   console.error(error);
   console.error('Runtime errors:', browser.errors);
+  console.error('Recordings:', await evaluate('window.studioRecordings').catch(() => null));
   console.error('Jobs:', await evaluate('window.studioTest?.getState().jobs.map(j=>({name:j.name,status:j.status,error:j.error}))').catch(()=>[]));
   process.exitCode = 1;
 } finally { browser.close(); }

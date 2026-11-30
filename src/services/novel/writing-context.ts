@@ -137,6 +137,13 @@ export const NOVEL_WRITING_PRINCIPLES = `【叙事与语言】
 - 减少重复比喻、身体反应、解释句和抽象感悟，尤其避免先展示再解释同一情绪。正常的“感到”、比喻、环境描写无需一律删除。
 - 结尾停在本章真正改变的处境、决定、行动或问题上；不重复制造同一种悬念，不追加人生总结。只输出作品正文，不输出自评或写作说明。`;
 
+export function formatRecentChapterSection(chapter: NovelChapter): string {
+  const { content, order, title } = chapter;
+  const complete = content.length <= 3500;
+  const text = complete ? content : `${content.slice(0, 1200)}\n【中间正文有省略，请以实际引文为据】\n${content.slice(-2300)}`;
+  return `【第${order + 1}章《${title}》${complete ? '正文' : '正文节选'}，已发生事实】\n${text}`;
+}
+
 export function buildWritingContext(
   source: NovelWritingSource,
   bible: StoryBible,
@@ -177,11 +184,7 @@ export function buildWritingContext(
     archiveBudget -= section.length;
   }
   chapterSections.reverse();
-  for (const c of previous.filter(c => recentIds.has(c.id))) {
-    const complete = c.content.length <= 3500;
-    const text = complete ? c.content : `${c.content.slice(0, 1200)}\n【中间正文有省略，请以实际引文为据】\n${c.content.slice(-2300)}`;
-    chapterSections.push(`【第${c.order + 1}章《${c.title}》${complete ? '正文' : '正文节选'}，已发生事实】\n${text}`);
-  }
+  chapterSections.push(...previous.filter(c => recentIds.has(c.id)).map(formatRecentChapterSection));
   const currentChapter = chapters.find(c => c.order === chapterIndex);
   const evidenceFocus = (focus || currentChapter?.outline || '').slice(0, 6000).normalize('NFKC').toLowerCase();
   const evidence = findPriorChapterEvidence(previous, evidenceFocus, chapterSections);

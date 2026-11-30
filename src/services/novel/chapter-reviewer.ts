@@ -3,10 +3,10 @@ import { providerRouter } from '@/services/providers';
 import { useProviderStore } from '@/stores/providerStore';
 import type { NovelChapter } from '@/types';
 import type { LLMGenerateRequest } from '@/types/providers';
-import { buildWritingContext, NOVEL_WRITING_PRINCIPLES, textFingerprint, type NovelWritingSource } from './writing-context';
+import { buildWritingContext, formatRecentChapterSection, NOVEL_WRITING_PRINCIPLES, textFingerprint, type NovelWritingSource } from './writing-context';
 import {
   EDITORIAL_DIMENSIONS, parseEditorialAssessment, needsEditorialRevision, parseEditorialEdits,
-  labelEditorialParagraphs, parseOutlineAssessment, applyEditorialEdits, isReviewCurrent,
+  editorialParagraphs, labelEditorialParagraphs, parseOutlineAssessment, applyEditorialEdits, isReviewCurrent,
   type EditorialAssessment, type EditorialEdit,
 } from './editorial-review';
 
@@ -41,6 +41,19 @@ interface ReviewDraftOptions {
   restoreFrom?: string;
   signal?: AbortSignal;
   onStage?: (stage: ChapterReviewStage) => void;
+}
+interface RevisionDraft {
+  beforeFingerprint: string;
+  content: string;
+  edits: EditorialEdit[];
+}
+interface PendingRevision extends RevisionDraft {
+  contextFingerprint: string;
+  revisionFocus?: string;
+}
+interface ReviewedRevision extends RevisionDraft {
+  review: ChapterReviewReport;
+  timestamp: string;
 }
 
 export class ChapterReviewer {
@@ -171,11 +184,42 @@ ${NOVEL_WRITING_PRINCIPLES}
     signal?: AbortSignal;
   } = {}): Promise<ChapterReviewReport> {
     const reference = this.buildContext(chapterIndex, context);
+    const earlierChapters = context.chapters.filter(chapter => chapter.order < chapterIndex);
     const factSources = [context.source.description,
       ...this.repo.loadBible().worldSettings.flatMap(setting => setting.constraints ?? []),
       ...Object.values(this.repo.loadWorldbuilding().dimensions.coreRules?.fields ?? {}),
-      ...context.chapters.filter(chapter => chapter.order < chapterIndex).map(chapter => chapter.content),
+      ...earlierChapters.map(chapter => chapter.content),
     ];
+    const endingRange = (prefix: 'R' | 'C', first: number, last: number) => {
+      const start = Math.max(first, last - 3);
+      return start === last ? prefix + last : `${prefix}${start}-${prefix}${last}`;
+    };
+    const contentParagraphs = editorialParagraphs(content);
+    const finalParagraph = contentParagraphs[contentParagraphs.length - 1] ?? '';
+    const finalSentence = finalParagraph.match(/[^.!?。！？\r\n]+[.!?。！？][”’」』"]?$/u)?.[0].trim() ?? '';
+    const priorEndings = earlierChapters.filter(chapter => chapter.content.trim()).sort((a, b) => a.order - b.order).slice(-3).flatMap(chapter => {
+      const section = formatRecentChapterSection(chapter);
+      const offset = reference.lastIndexOf(section);
+      if (offset < 0) return [];
+      const before = editorialParagraphs(reference.slice(0, offset)).length;
+      const paragraphs = editorialParagraphs(section);
+      const last = before + paragraphs.length;
+      const lastFour = Math.max(0, paragraphs.length - 4);
+      const match = finalSentence.length >= 12
+        ? paragraphs.slice(lastFour).findIndex(paragraph => paragraph.includes(finalSentence))
+        : -1;
+      return [{ chapterNumber: chapter.order + 1, range: endingRange('R', before + 1, last),
+        matchingParagraph: match >= 0 ? before + lastFour + match + 1 : undefined }];
+    });
+    const repeatedEnding = priorEndings.slice().reverse().find(ending => ending.matchingParagraph !== undefined);
+    const labeledReference = labelEditorialParagraphs(reference, 'R');
+    const labeledContent = labelEditorialParagraphs(content);
+    const endingIndex = priorEndings.length && labeledContent
+      ? `\n\n【章末段落索引】\n${priorEndings.map(ending => `第${ending.chapterNumber}章末 ${ending.range}`).join('\n')}\n本章章末 ${endingRange('C', 1, contentParagraphs.length)}`
+      : '';
+    const endingComparison = repeatedEnding
+      ? `\nC${contentParagraphs.length}的末句也出现在R${repeatedEnding.matchingParagraph}。对照两章在这句话前的选择和后果，判断重复是否影响阅读。`
+      : '';
     const systemPrompt = `你是一位认真通读作品的小说编辑。判断阅读效果，分数只是辅助，不是文学质量证书。
 ${NOVEL_WRITING_PRINCIPLES}
 审读六个维度：
@@ -190,8 +234,9 @@ voice_quality：语言是否准确自然，是否重复意象、句式和身体�
 结合前文通读完整正文，重点检查章间衔接和结尾。原始简介优先；规划不等于已发生事实；人物猜想不等于事实。文风公约也要接受阅读效果检验，不能因为遵守了“白描”“微表情”“环境外化”等要求就给出好评。不能因只命中一个普通词、出现比喻或叙述较安静就判定“AI写作”。不得捏造漏洞、要求未提供的章节证据，或为了凑数量报错。悬念暂未解释不等于缺陷，不要建议增加神秘表情、回避动作、新比喻来替代真实的动机和推进；没有改善作用的换词不要报。
 若人物当场用照片、记录、信物或证词作出关键判断，核对正文是否写明取得过程，以及它确实包含人物声称看到的内容。比如只拍到包口的照片，不能直接用来辨认票面日期。已经用来推进剧情却缺少取得过程的，指出实际使用处和需要补足的动作，归为因果缺口；后续才会验证的证据可以暂留。
 按场景先后核对关键知识：角色首次看到批注、听到证词或收到通知之前，不能把内容当成已知信息来决定行动。记录在手机、纸本或档案中时，核对后文重新使用的是否是同一份记录，并查找是否有明确的转抄或移交。收到新消息、角色转述、实际验证是不同事件。
+对比手续和规则时，先核对是否属于同一事项及同一阶段，包括先到件、内部排序、签阅、窗口受理。结合前后段落核对人物是否已经澄清先前的理解。可靠答复或有明确归属的转述也能交代交接结果。
 必要的心理直述、平常的说明、人物在压力下偶尔反问，不违反“克制”或“冷静”。不要按旧文风公约或性格标签逐句执法；不得建议用捏手指、看窗外等无实质作用的动作替代清楚的心理。职业判断须有已提供的规则或可靠常识支持，不能臆造单位规章或断言照片等同实物鉴定。
-每个问题必须用 paragraphId 指向本章对应段落（例如C12）；涉及连续多段可用C12-C15，最多连续20段。如声称前后冲突，referenceId须指向对照原文：本章其他段落用C编号（如C7），前文/设定用R编号（如R3）；其他问题填空字符串。两种编号不能混为同一范围。引用由系统从段落编号提取，你不要重新抄写或改写引文。问题需要解释读者为何受到影响，并给出具体修订方向。
+每个问题用 paragraphId 指向本章对应段落（例如C12）。连续多段可用C12-C15，最多连续20段。对照冲突或重复时用 referenceId 指向另一处原文。本章其他段落用C编号，前文或设定用R编号。其余问题留空。引用由系统从段落编号提取，无需另抄引文。说明实际阅读影响和具体修订方向。
 每条用 basis 标记依据。conflict 表示两处明确的表述不能同时成立，currentEvidence 和 referenceEvidence 分别逐字摘录各自段落里直接冲突的短句。对照只采用本章、前文、作者原始约束或明确的世界规则。推演的方案只用来讨论叙事，不能证明事实矛盾。
 只输出当前仍需处理的问题。如果意见本身认为当前文字已修复、两处可以同时成立、或者只是提醒保持现状，请省略该意见。“6月15日的日期戳是前一天晚上盖的”和“6月14日晚盖戳”表示同一晚，不能因为读者需要换算日期而判定事实冲突。
 判断章间时序时，允许新章从上一章已完成的交接之后接着写。比如前章写完交件和返回，本章从“她回来后”开始，这两处一致。核对当前句是否明确倒置顺序、重复发生或改变状态，再判为冲突；省略已写的过程本身不用报，确需补一句定位时按叙事意见处理。并列句各自有明确宾语时按各自宾语理解，例如“按程序询问包的特征；日期不主动问”与“不主动问日期”一致。不能把读者可能联想到的事件写成正文已经发生的事实。
@@ -199,7 +244,7 @@ voice_quality：语言是否准确自然，是否重复意象、句式和身体�
 如认为正文混入报错、对话指令或写作标记，要引用C段中实际出现的字样。例如叙述把“第16章”写成人物行动或备忘录的来源时，要求改成故事内的时间或事件；角色读到真实存在的文件章节、条款和编号可以保留。行文像梗概、句子简短、R段有审读记录或上一轮发生接口错误，都不足以认定正文包含系统文字。仍可指出有原文依据的叙事和语言问题。
 uncertain 表示读者需要核对的疑点，说明尚缺的事实。保留人物口供和推测的归属。举例：23点45分到站，“二十分钟前”是相对转述时间。文中未写转述时刻，就不能先假定23:55再宣布23:35来访；也不能把两个未确认身份的人算成同一人。勿为修复疑点补造精确时刻、距离、证词。craft 用于有明确阅读影响的结构和文字建议。
 critical 用于有直接证据的硬事实矛盾或核心承诺被破坏，major 是影响阅读的因果、人物、节奏或语言问题，minor 是可选的局部改善。只在 summary 中写原文支持的阅读判断。
-判断场景的作用时看人物获得的新信息是否改变后续行动、证据能否引用或者责任由谁承担。查清一条规则的适用边界并据此改变做法，可以完成一场戏；没有争吵、额外阻拦或明显损失，不是独立的 major 问题。若认为场景仍重复，指出前文已完成的同一行动和本章缺少的具体变化。
+对照最近三章提供的正文，检查读者是否已掌握相同的案情、解释或办理过程。按章末段落索引逐章比较收尾，留意同样的待办、决定、准备动作和结尾句。即使正文查到新的事实，仍要判断收尾有没有把新的变化写清，或用上一章已用过的收束冲淡了它。重点看新信息是否改变选择、证据能否引用、责任由谁承担。必要的交接、安静的收束和改变了线索含义的呼应都可以保留。只报告实际拖慢阅读的重复，用 craft 标记，paragraphId 和 referenceId 分别引用本章和前文的具体正文，并说明修订时需保留的新信息或后果。根据提供的片段作判断，省略处留待核实。
 只输出严格 JSON，最多8个确有依据且按影响排序的问题。summary指出具体阅读效果，不泛泛称赞氛围或细腻。提取本章最多10条对后文重要的已发生事实或未解问题；每条只写所指段落直接支持的一件事，区分推测与确认，不能把设定、大纲或其他段落的信息补进来，不凑数量：
 给每条续写记录标注 kind：clue 是原文出现的线索或未解问题，prop 是重要物件的来源、特征、归属或移交，world 是正文明确体现的长期规则或社会制度，event 是其他对后文重要的事件或人物关系。同一记录标注最直接相关的一类。道具记录应明确物件名和它在文中可核对的状态，例如“帆布包和车票由刘姐封袋后锁入铁皮柜”。用手机拍照是取证过程，应记作线索或事件；如果记录的是照片这份物证本身，应写清照片记下了什么、保存在何处或交给了谁。普通景物不属于世界规则，人物猜想不得写成结论。
 续写记录可附 link。kind 为 relationship 时，两个端点必须是有明确称呼的人物，predicate 写出交接、拒绝、承诺或立场变化等具体行为。kind 为 fact 时，优先连接证词、记录、物件、地点或行动，predicate 保留信息来源与核实程度。subject 和 object 必须逐字出现在所指段落。只有同场、姓名提及或猜测时省略 link，不能推断身份或私交。
@@ -220,12 +265,21 @@ critical 用于有直接证据的硬事实矛盾或核心承诺被破坏，major
       const invalidJson = failure instanceof SyntaxError;
       const response = await this.generateEditorial({
         taskType: 'review', systemPrompt: invalidJson ? systemPrompt + '\n直接输出 JSON 对象。首个非空白字符必须是 {。JSON 之外不得有读后感、说明或代码围栏。' : systemPrompt,
-        userPrompt: `【创作约束与前文，R编号】\n${labelEditorialParagraphs(reference, 'R')}\n\n【待审第${chapterIndex + 1}章完整正文，C编号】\n${labelEditorialParagraphs(content)}${revisionCheck}${focusCheck}${correction}`,
+        userPrompt: `【创作约束与前文，R编号】\n${labeledReference}${endingIndex}${endingComparison}\n\n【待审第${chapterIndex + 1}章完整正文，C编号】\n${labeledContent}${revisionCheck}${focusCheck}${correction}`,
         responseFormat: 'json', temperature: 0.2, maxTokens: 16384, thinking: !invalidJson,
       }, options.signal);
       options.signal?.throwIfAborted();
       try {
         const assessment = parseEditorialAssessment(response.content, content, reference, excerpt => factSources.some(source => source.includes(excerpt)));
+        if (repeatedEnding && !assessment.findings.some(finding =>
+          finding.quote.includes(finalSentence) && finding.referenceQuote.includes(finalSentence))) {
+          const problem = `本章末句也出现在第${repeatedEnding.chapterNumber}章收尾。`;
+          assessment.findings.push({
+            dimension: 'plot_coherence', severity: 'minor', basis: 'uncertain', quote: finalSentence, referenceQuote: finalSentence,
+            problem, suggestion: '核对两次使用是否产生了新的叙事含义。若只是重复同一个动作，可以收在本章的选择或后果上。',
+          });
+          assessment.dimensions.find(dimension => dimension.name === 'plot_coherence')?.issues.push(`${problem}（原文：${finalSentence}）`);
+        }
         const report: ChapterReviewReport = {
           ...assessment, novelId: this.novelId, chapter: chapterIndex,
           overallScore: Math.round(assessment.dimensions.reduce((sum, d) => sum + d.score, 0) / assessment.dimensions.length),
@@ -290,14 +344,7 @@ critical 用于有直接证据的硬事实矛盾或核心承诺被破坏，major
   async reviewDraft({ chapter, context }: ChapterReviewTarget, options: ReviewDraftOptions) {
     const { id, order, content } = chapter;
     const reference = this.buildContext(order, context);
-    const checkCurrent = () => {
-      options.signal?.throwIfAborted();
-      const current = options.current();
-      if (!current || current.chapter.order !== order || current.chapter.content !== content
-        || this.buildContext(order, current.context) !== reference) {
-        throw new Error('正文或创作依据在审读期间已改变，请重新审读。');
-      }
-    };
+    const checkCurrent = () => this.assertCurrentChapter(chapter, reference, options);
     checkCurrent();
 
     let report = options.reuseReview
@@ -314,7 +361,6 @@ critical 用于有直接证据的硬事实矛盾或核心承诺被破坏，major
 
     const beforeFingerprint = textFingerprint(content);
     const contextFingerprint = textFingerprint(reference);
-    const candidateKey = 'chapter-revision-candidate:' + id;
     const pendingKey = 'chapter-revision-pending:' + id;
     const unreviewed = options.reuseReview ? this.loadPendingRevision(id, content, reference) : null;
     let pending = unreviewed && (!revisionFocus || revisionFocus === unreviewed.revisionFocus) ? unreviewed : null;
@@ -340,27 +386,71 @@ critical 用于有直接证据的硬事实矛盾或核心承诺被破坏，major
       });
       checkCurrent();
       candidate = pending.content;
-      this.repo.saveCustomData(candidateKey, { beforeFingerprint, content: candidate, edits: pending.edits, review: candidateReview, timestamp: new Date().toISOString() });
+      this.saveCandidateReview(id, pending, candidateReview);
       this.repo.saveCustomData(pendingKey, null);
       pending = null;
     }
     if (candidateReview.status !== 'reviewed' || candidate === content) return { content, report, revised: false };
 
-    this.saveRevisionBackup(id, options.restoreFrom || content, candidate);
-    options.applyRevision(candidate);
-    this.saveReview(candidateReview);
-    return { content: candidate, report: candidateReview, revised: true };
+    return this.applyReviewedRevision(id, options.restoreFrom || content, candidate, candidateReview, options.applyRevision);
+  }
+
+  async reviewRevisionCandidate(
+    { chapter, context }: ChapterReviewTarget,
+    displayedContent: string,
+    options: Pick<ReviewDraftOptions, 'current' | 'signal'> & { applyRevision: (content: string) => void },
+  ) {
+    const { id, order, content } = chapter;
+    const reference = this.buildContext(order, context);
+    this.assertCurrentChapter(chapter, reference, options);
+    const loadCandidate = () => this.loadPendingRevision(id, content, reference)
+      ?? this.loadCurrentRevisionCandidate(id, content, reference);
+    const candidate = loadCandidate();
+    if (!candidate || candidate.content !== displayedContent) throw new Error('候选稿已改变，请重新查看对照后复审。');
+
+    const report = await this.reviewChapter(order, candidate.content, context, {
+      persist: false, candidate: true,
+      revisionFocus: 'revisionFocus' in candidate ? candidate.revisionFocus : undefined,
+      signal: options.signal,
+    });
+    this.assertCurrentChapter(chapter, reference, options);
+    if (JSON.stringify(loadCandidate()) !== JSON.stringify(candidate)) throw new Error('候选稿已改变，请重新查看对照后复审。');
+
+    this.saveCandidateReview(id, candidate, report);
+    if ('contextFingerprint' in candidate) this.repo.saveCustomData('chapter-revision-pending:' + id, null);
+    if (report.status !== 'reviewed') return { content, report, revised: false };
+    return this.applyReviewedRevision(id, content, candidate.content, report, options.applyRevision);
+  }
+
+  private assertCurrentChapter(chapter: ChapterReviewTarget['chapter'], reference: string, options: Pick<ReviewDraftOptions, 'current' | 'signal'>) {
+    options.signal?.throwIfAborted();
+    const current = options.current();
+    if (!current || current.chapter.id !== chapter.id || current.chapter.order !== chapter.order || current.chapter.content !== chapter.content
+      || this.buildContext(chapter.order, current.context) !== reference) {
+      throw new Error('正文或创作依据在审读期间已改变，请重新审读。');
+    }
+  }
+
+  private saveCandidateReview(id: string, { beforeFingerprint, content, edits }: RevisionDraft, review: ChapterReviewReport) {
+    this.repo.saveCustomData<ReviewedRevision>('chapter-revision-candidate:' + id, {
+      beforeFingerprint, content, edits, review, timestamp: review.timestamp,
+    });
+  }
+
+  private applyReviewedRevision(id: string, before: string, content: string, report: ChapterReviewReport, applyRevision: (content: string) => void) {
+    this.saveRevisionBackup(id, before, content);
+    applyRevision(content);
+    this.saveReview(report);
+    return { content, report, revised: true };
   }
 
   loadPendingRevision(chapterId: string, content: string, reference: string) {
-    const saved = this.repo.loadCustomData<{
-      beforeFingerprint: string; contextFingerprint: string; content: string; edits: EditorialEdit[]; revisionFocus?: string;
-    } | null>('chapter-revision-pending:' + chapterId, null);
+    const saved = this.repo.loadCustomData<PendingRevision | null>('chapter-revision-pending:' + chapterId, null);
     return saved?.beforeFingerprint === textFingerprint(content) && saved.contextFingerprint === textFingerprint(reference) ? saved : null;
   }
 
   loadCurrentRevisionCandidate(chapterId: string, content: string, reference: string) {
-    const saved = this.repo.loadCustomData<{ beforeFingerprint: string; content: string; review: ChapterReviewReport } | null>(
+    const saved = this.repo.loadCustomData<ReviewedRevision | null>(
       'chapter-revision-candidate:' + chapterId, null,
     );
     return saved?.beforeFingerprint === textFingerprint(content) && isReviewCurrent(saved.review, saved.content, reference)
@@ -368,8 +458,7 @@ critical 用于有直接证据的硬事实矛盾或核心承诺被破坏，major
   }
 
   saveRevisionBackup(chapterId: string, before: string, after: string): void {
-    if (before && before !== after) this.repo.saveCustomData('chapter-revision:' + chapterId,
-      { before, afterFingerprint: textFingerprint(after), timestamp: new Date().toISOString() });
+    this.repo.saveChapterRevisionBackup(chapterId, before, after);
   }
 
   saveReview(report: ChapterReviewReport): void {

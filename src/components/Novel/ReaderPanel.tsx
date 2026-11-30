@@ -13,11 +13,14 @@ import {
 const tauriWin = () => (window as any).__TAURI__.window.getCurrent();
 import { useTranslation } from '@/i18n';
 import type { NovelChapter } from '@/types';
+import { editorialParagraphs } from '@/services/novel/editorial-review';
+import type { ManuscriptExcerpt } from '@/services/novel/manuscript-review';
 
 interface ReaderPanelProps {
   title: string;
   chapters: NovelChapter[];
   initialChapterId?: string | null;
+  initialExcerpt?: ManuscriptExcerpt | null;
   onClose: () => void;
 }
 
@@ -28,7 +31,7 @@ const FONT_FAMILIES = [
 ];
 
 const ReaderPanel: React.FC<ReaderPanelProps> = ({
-  title, chapters, initialChapterId, onClose,
+  title, chapters, initialChapterId, initialExcerpt, onClose,
 }) => {
   const { t } = useTranslation();
   const contentRef = useRef<HTMLDivElement>(null);
@@ -60,11 +63,19 @@ const ReaderPanel: React.FC<ReaderPanelProps> = ({
   // Parse markdown-style content into paragraphs
   const paragraphs = useMemo(() => {
     if (!currentChapter?.content) return [];
-    return currentChapter.content
-      .split(/\n{2,}/)
-      .map((p) => p.trim())
-      .filter(Boolean);
+    let offset = 0;
+    return editorialParagraphs(currentChapter.content).map(text => {
+      const start = currentChapter.content.indexOf(text, offset);
+      offset = start + text.length;
+      return { text, start };
+    });
   }, [currentChapter]);
+
+  useEffect(() => {
+    if (currentChapter?.id === initialExcerpt?.chapterId) {
+      contentRef.current?.querySelector('[data-testid="reader-cited-passage"]')?.scrollIntoView({ block: 'center' });
+    }
+  }, [currentChapter?.id, initialExcerpt]);
 
   const handleTitlebarMouseDown = useCallback(async (e: React.MouseEvent) => {
     if (e.button !== 0) return;
@@ -175,7 +186,7 @@ const ReaderPanel: React.FC<ReaderPanelProps> = ({
         <Tooltip title={isFullscreen ? t('reader.exitFullscreen') : t('reader.fullscreen')}>
           <Button type="text" size="small" icon={isFullscreen ? <CompressOutlined /> : <ExpandOutlined />} onClick={toggleFullscreen} />
         </Tooltip>
-        <Button type="text" size="small" icon={<CloseOutlined />} onClick={onClose} />
+        <Button type="text" size="small" icon={<CloseOutlined />} aria-label={t('common.close')} onClick={onClose} />
       </div>
 
       {/* Settings panel */}
@@ -263,7 +274,11 @@ const ReaderPanel: React.FC<ReaderPanelProps> = ({
             </div>
 
             {/* Paragraphs */}
-            {paragraphs.map((p, i) => (
+            {paragraphs.map(({ text, start }, i) => {
+              const citation = initialExcerpt?.chapterId === currentChapter?.id ? initialExcerpt : undefined;
+              const index = citation ? citation.start - start : -1;
+              const highlight = citation && index >= 0 && text.slice(index, index + citation.quote.length) === citation.quote;
+              return (
               <p key={i} style={{
                 fontFamily, fontSize, lineHeight,
                 textIndent: fontSize * 2,
@@ -272,9 +287,12 @@ const ReaderPanel: React.FC<ReaderPanelProps> = ({
                 textAlign: 'justify',
                 wordBreak: 'break-word',
               }}>
-                {p}
+                {highlight ? <>{text.slice(0, index)}
+                  <mark className="manuscript-review__highlight" data-testid="reader-cited-passage">{citation.quote}</mark>
+                  {text.slice(index + citation.quote.length)}</> : text}
               </p>
-            ))}
+              );
+            })}
 
             {/* Chapter end nav */}
             <div style={{

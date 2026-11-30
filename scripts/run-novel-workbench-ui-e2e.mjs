@@ -18,12 +18,30 @@ const requests = [], external = [], pages = [], assertions = [];
 let failDialogue = false, streamIndex = 0, holdStream, holdRevision, offerRevision = false, revisionGatewayError = false;
 let offerIncompleteRevision = false;
 let failCandidateReview = false;
+let holdCandidateReview;
+let flagCorrectedRevision = false;
 let truncatedBeat = false;
 let malformedAutopilotReview = false;
 let truncateChapterReview = false;
+let interruptManuscript = true;
+let truncateManuscript = true;
+let invalidManuscriptCitation = true;
+let prematureCoveredDecision = true;
+const ledgerBefore = '林岚把回执编号抄进蓝色档案册。';
+const ledgerAfter = '林岚把回执编号抄进绿色档案册。';
+const applicationPlan = '林岚想，下班就把申请交到值班台。';
+const applicationOutcome = '值班台昨晚收到了那张申请，今天退回来让我补签。';
+const affectedPassages = ['保安从蓝色档案册上抄回执编号。', '林岚把蓝色档案册锁进铁柜。', '陈默后来还记得那本蓝色档案册。'];
+const correctedPassages = ['保安从封皮有折痕的绿色档案册上抄回执编号。', '林岚把绿色档案册锁进铁柜。', '陈默后来还记得那本绿色档案册。'];
+const readPassages = input => [...input.matchAll(/\[(P\d+(?:\.\d+)?|B\d+|N\d+)\] [^\n]*?第(\d+)章[^\n]*\n([\s\S]*?)(?=\n\n\[(?:P\d+(?:\.\d+)?|B\d+|N\d+)\] |\n\n上次输出无法采用。|$)/g)]
+  .map(([, id, chapter, quote]) => ({ id, chapter: Number(chapter), quote: quote.split('\n该段记录：')[0] }));
 const drafts = ['林岚把登记簿放在值班桌上。', '保安核对编号后签了字。', '林岚收好回执，离开值班室。'];
 const signedAlone = '本次由保安一人签收回执。';
 const incompleteRevision = '保安独自签下回执。';
+const correctedRevision = '本次两人共同签收回执。';
+const priorEnding = '她点了一遍票箱，发动头班车。';
+const repeatedEnding = '她再数了一遍票箱，发动了下一趟车。';
+const recurringLastSentence = '挡位挂进去，车缓缓挪出车场。';
 const countersignRule = '值班室内回执必须由两人共同签收。';
 const archiveRule = '档案室仅在工作日开放。';
 const incorrectArchiveVisit = '林岚周日进入档案室调阅。';
@@ -65,6 +83,86 @@ app.onEvent(event => {
         field: 'description', paragraphId: user.includes('上次审读无法定位修改') ? 'C1' : 'C99',
         referenceId: reference[1], reason: '周日无法调阅，档案室仅在工作日开放。', replacement: '[C1]\n' + revisedArchiveVisit,
       }] : [] };
+    } else if (system.includes('【整稿审读·正文】')) {
+      const prose = body.messages[1].content.split('【本批待审正文】\n')[1];
+      if (truncateManuscript) {
+        truncateManuscript = false;
+        const reply = JSON.stringify({ choices: [{ message: { content: '' }, finish_reason: 'length' }] });
+        return app.call('Fetch.fulfillRequest', { requestId, responseCode: 200,
+          responseHeaders: [{ name: 'Content-Type', value: type }], body: Buffer.from(reply).toString('base64') });
+      }
+      if (interruptManuscript && prose.includes(affectedPassages[0])) {
+        interruptManuscript = false;
+        return app.call('Fetch.fulfillRequest', { requestId, responseCode: 400, body: '' });
+      }
+      const passages = readPassages(prose);
+      const chapters = new Map(passages.map(passage => [passage.chapter, passage]));
+      for (const quote of [ledgerBefore, affectedPassages[0]]) {
+        const selected = passages.find(passage => passage.quote.includes(quote));
+        if (selected) chapters.set(selected.chapter, selected);
+      }
+      const planned = passages.find(passage => passage.quote.includes(applicationPlan));
+      const repeated = passages.find(passage => passage.quote.includes(affectedPassages[0]));
+      content = { findings: [
+        ...(planned ? [{ topic: 'foreshadowing', problem: '申请递交尚待交代。', suggestion: '核对递交结果。', evidence: [planned.id] }] : []),
+        ...(planned ? [{ topic: 'continuity', problem: '窗口登记时间仍需核实。', suggestion: '核对登记时间。',
+          evidence: [planned.id] }] : []),
+        ...(repeated ? [{ topic: 'pacing', problem: '回执编号的档案册办理过程重复。', suggestion: '合并重复交接。',
+          evidence: [repeated.id] },
+        { topic: 'character', problem: '保安的动作可以稍作收束。', suggestion: '按作者偏好调整。', evidence: [repeated.id] }] : []),
+      ], notes: [...chapters.values()].map(({ id }) => ({
+        id, fact: '取自本章正文的记录。',
+      })) };
+    } else if (system.includes('【整稿审读·跨章核对】')) {
+      const raw = body.messages[1].content;
+      const notes = readPassages(raw);
+      const one = notes.find(entry => entry.chapter === 1 && entry.quote.includes(ledgerBefore));
+      const nine = notes.find(entry => entry.chapter === 9 && entry.quote.includes(affectedPassages[0]));
+      assert.ok(one && nine, 'comparison draws real notes from both manuscript batches');
+      content = { findings: [{ topic: 'continuity', problem: '前后章节交代了同一本档案册。',
+        suggestion: '对照档案册的交接和查阅路径。', evidence: [invalidManuscriptCitation ? 'P999999' : one.id, nine.id] }] };
+      invalidManuscriptCitation = false;
+    } else if (system.includes('【整稿审读·核对意见】')) {
+      const [, candidates] = body.messages[1].content.split('【待复核意见】\n');
+      const rows = candidates.split('\n\n【实际正文')[0].split('\n').map(line => JSON.parse(line));
+      const grouped = rows.find(row => row.problem.includes('同一本档案册'));
+      const sources = readPassages(body.messages[1].content.split('【实际正文，含同章后续及后文章节】\n')[1]);
+      const result = sources.find(passage => passage.quote.includes(applicationOutcome));
+      assert.ok(grouped && result, 'review sees the later outcome and finds both sources of the repeated issue');
+      content = { decisions: rows.map(row => {
+        if (row.problem.includes('递交尚待')) return { id: row.id, action: 'covered',
+          reason: '第10章明确交代申请已收到、退回要求补签。',
+          evidence: [prematureCoveredDecision ? row.cited[0] : result.id] };
+        if (row.problem.includes('办理过程重复')) return { id: row.id, action: 'merge', into: grouped.id };
+        if (row.problem.includes('窗口登记时间')) return { id: row.id, action: 'covered', evidence: ['P999999'],
+          reason: '引用了书稿未提供的段落。' };
+        return { id: row.id, action: 'keep', priority: row.id === grouped.id ? 'important' : 'optional', reason: row.suggestion };
+      }) };
+      prematureCoveredDecision = false;
+    } else if (system.includes('【前文改动影响】')) {
+      const raw = body.messages[1].content;
+      const old = readPassages(raw.split('【前文改前】')[1].split('【前文改后】')[0])
+        .find(passage => passage.quote.includes(ledgerBefore));
+      const updated = readPassages(raw.split('【前文改后】')[1].split('【待检查后续正文】')[0])
+        .find(passage => passage.quote.includes(ledgerAfter));
+      assert.ok(old && updated, 'impact check receives the actual baseline and latest changed passage');
+      const later = readPassages(raw.split('【待检查后续正文】')[1]);
+      content = { findings: affectedPassages.flatMap((quote, index) => {
+        const affected = later.find(passage => passage.quote.includes(quote));
+        return affected ? [{ prior: old.id, changed: updated.id, target: affected.id,
+          problem: '后文仍沿用了档案册原有的颜色。', replacement: correctedPassages[index] }] : [];
+      }) };
+    } else if (system.includes('【复查本轮修改】')) {
+      const raw = body.messages[1].content;
+      const rows = raw.split('【本轮采纳记录】\n')[1].split('\n\n【当前保存正文】')[0].split('\n').map(line => JSON.parse(line));
+      const latest = readPassages(raw.split('【当前保存正文】\n')[1]);
+      assert.ok(latest.some(source => source.quote.includes(ledgerAfter)), 'recheck uses the latest saved earlier chapter');
+      content = { decisions: rows.map(row => {
+        const source = latest.find(passage => passage.chapter === row.chapter && passage.quote.includes(row.accepted));
+        assert.ok(source, 'recheck receives the actual modified downstream prose');
+        return { id: row.id, status: row.id === 'I1' ? 'resolved' : 'needs-review',
+          reason: row.id === 'I1' ? '已核对回执编号采用的新档案册。' : '封存位置还需要核对。', evidence: [source.id] };
+      }) };
     } else if (system.includes('认真通读作品的小说编辑')) {
       const user = body.messages[1].content;
       if (truncateChapterReview) {
@@ -81,6 +179,7 @@ app.onEvent(event => {
         failCandidateReview = false;
         return app.call('Fetch.fulfillRequest', { requestId, responseCode: 400, body: '' });
       }
+      if (holdCandidateReview && user.includes('[C4]\n' + correctedRevision)) await holdCandidateReview;
       content = user.includes(signedAlone) && user.includes(countersignRule) ? { ...review, findings: [{
         dimension: 'timeline_consistency', severity: 'minor', basis: 'conflict',
         quote: signedAlone, referenceQuote: countersignRule,
@@ -91,6 +190,29 @@ app.onEvent(event => {
         dimension: 'plot_coherence', severity: 'major', basis: 'craft',
         quote: incompleteRevision, problem: '改稿仍未交代另一位签收人。', suggestion: '写明两人共同签收。',
       }] };
+      if (flagCorrectedRevision && user.includes('[C4]\n' + correctedRevision)
+        && user.includes('【复审需逐条核查的原稿与上轮改稿问题】')) {
+        content = { ...review, findings: [{
+          dimension: 'plot_coherence', severity: 'major', basis: 'craft', paragraphId: 'C4',
+          problem: '改稿仍未交代两人共同签收。', suggestion: '交代另一位签收人。',
+        }] };
+      }
+      if (user.includes('[C2]\n' + repeatedEnding)) {
+        const reference = user.match(new RegExp('\\[(R\\d+)\\]\\n' + priorEnding));
+        assert.ok(reference, 'the prior ending has its own reference paragraph');
+        const range = user.match(/第3章末 (R\d+)(?:-(R\d+))?/);
+        const lastParagraph = 'R' + (Number(reference[1].slice(1)) + 1);
+        assert.equal(range?.[2] ?? range?.[1], lastParagraph, 'the ending index points to the final paragraph of the prior chapter');
+        assert.match(user, /本章章末 C1-C3/);
+        assert.ok(user.includes('C3的末句也出现在' + lastParagraph));
+        assert.match(system, /逐章比较收尾/);
+        assert.match(system, /用 craft 标记，paragraphId 和 referenceId 分别引用本章和前文/);
+        content = { ...review, findings: [{
+          dimension: 'plot_coherence', severity: 'minor', basis: 'craft', paragraphId: 'C2', referenceId: reference[1],
+          problem: '连续两章重复盘点和发车，收尾削弱了读者刚得到的新线索。',
+          suggestion: '保留新登记的线索，收在它带来的下一步选择。',
+        }] };
+      }
       if (user.includes('[C1]\n林岚和陈默在二楼核对登记。')) content = {
         ...content,
         continuityNotes: [...content.continuityNotes, {
@@ -104,11 +226,11 @@ app.onEvent(event => {
         return app.call('Fetch.fulfillRequest', { requestId, responseCode: 503, body: '' });
       }
       const prose = body.messages[1].content.split('【审稿问题】')[0];
-      content = prose.includes('本次两人共同签收回执。') ? { edits: [{
-        before: '本次两人共同签收回执。', after: '两人一起在回执上签了字。', reason: '按作者要求让签收动作更具体。',
+      content = prose.includes(correctedRevision) ? { edits: [{
+        before: correctedRevision, after: '两人一起在回执上签了字。', reason: '按作者要求让签收动作更具体。',
       }] } : holdRevision || offerRevision || offerIncompleteRevision ? { edits: [{
         before: prose.includes(incompleteRevision) ? incompleteRevision : signedAlone,
-        after: offerIncompleteRevision ? incompleteRevision : '本次两人共同签收回执。',
+        after: offerIncompleteRevision ? incompleteRevision : correctedRevision,
         reason: '按世界规则签收。',
       }] } : { edits: [] };
       if (holdRevision) await holdRevision;
@@ -171,7 +293,7 @@ try {
     const {useProviderStore}=await import('/src/stores/providerStore.ts');
     const {NarrativeRepository}=await import('/src/services/novel/narrative-repository.ts');
     const now=new Date().toISOString(), id=${JSON.stringify(novelId)};
-    const bodies=['林岚核对车票，记下了编号。','陈默把帆布包放进柜子。','林岚和陈默在二楼核对登记。','林岚不由得停了一下。她想起登记簿，不由得又回到值班室。'];
+    const bodies=['林岚核对车票，记下了编号。\\n\\n'+${JSON.stringify(ledgerBefore)},'陈默把帆布包放进柜子。','林岚和陈默在二楼核对登记。\\n\\n'+${JSON.stringify(priorEnding + '\n\n' + recurringLastSentence)},'林岚不由得停了一下。她想起登记簿，不由得又回到值班室。\\n\\n'+${JSON.stringify(repeatedEnding + '\n\n' + recurringLastSentence)}];
     const nodes=Array.from({length:34},(_,order)=>({id:'chapter-'+order,novelId:id,nodeType:'chapter',parentId:null,order,title:'作者章节'+(order+1),outline:'按作者资料核对登记。',content:bodies[order]||'',wordCount:(bodies[order]||'').length,status:order<4?'complete':'planned',createdAt:now,updatedAt:now}));
     const legacy=nodes.map(n=>({...n,content:'错误的旧正文不应被读取。',wordCount:13}));
     const project={id,type:'novel',title:'工作台验收',description:'现实公交行业悬疑，禁止超自然。'+${JSON.stringify(archiveRule)},status:'in_progress',createdAt:now,updatedAt:now,tags:[],isFavorite:false,metadata:{genre:'mystery',style:'克制',language:'中文',targetWordCount:15000,currentWordCount:bodies.join('').length,chapters:legacy,volumes:[],storyNodes:nodes}};
@@ -207,8 +329,8 @@ try {
       assert.doesNotMatch(body, /错误的旧正文/);
     }
   }
-  assert.equal(pages.length, 14);
-  check('All 14 retained panels render; the 12 misleading entries are absent');
+  assert.equal(pages.length, 16);
+  check('All 16 workbench panels render, including both manuscript review entries');
 
   await open('quality', 'chapterReview');
   await choose(pane + ' .ant-select input', '第4章 · 作者章节4');
@@ -345,10 +467,23 @@ try {
   const wholeRequest = JSON.stringify(firstReviewRequest.messages);
   for (const marker of ['作者确认经历', '作者规则标记', '副线标记', '作者本章出场计划', '许安', '伏笔标记', '道具标记', '存放地点', '林岚和陈默在二楼核对登记。']) assert.ok(wholeRequest.includes(marker), 'review includes saved reference: ' + marker);
   for (const marker of ['错误的旧正文', '未确认关系', '未来才埋设的线索', '截至第6章台账状态', '持有者：陈默']) assert.ok(!wholeRequest.includes(marker), 'exclude unsupported or future data: ' + marker);
+  const pacingFinding = await app.evaluate(stored('chapter-reviews') + '.find(r=>r.chapter===3).findings[0]');
+  assert.equal(pacingFinding.basis, 'craft');
+  assert.equal(pacingFinding.quote, repeatedEnding);
+  assert.equal(pacingFinding.referenceQuote, priorEnding);
+  assert.ok((await text()).includes(priorEnding) && (await text()).includes(repeatedEnding));
+  const exactRepeat = await app.evaluate(stored('chapter-reviews') + '.find(r=>r.chapter===3)');
+  assert.equal(exactRepeat.status, 'reviewed');
+  assert.equal(exactRepeat.findings[1].basis, 'uncertain');
+  assert.equal(exactRepeat.findings[1].quote, recurringLastSentence);
+  assert.equal(exactRepeat.findings[1].referenceQuote, recurringLastSentence);
+  assert.match(await text(), /本章末句也出现在第3章收尾/);
+  check('Pacing review cites both endings and flags an exact repeated closing sentence for author review without blocking acceptance');
   await choose(pane + ' .ant-select input', '第1章 · 作者章节1');
   await app.textButton('运行评审', pane);
   await app.waitFor(`${stored('chapter-reviews')}.some(r=>r.chapter===0)`, 'first chapter review');
   assert.equal(requests.at(-1).thinking.type, 'disabled', 'the next review on the same route avoids the truncated reasoning mode');
+  assert.doesNotMatch(requests.at(-1).messages[1].content, /章末段落索引/, 'the opening chapter has no prior endings to compare');
   assert.match(await text(), /第1章/);
   assert.equal((await app.evaluate(stored('chapter-reviews'))).length, 2);
   check('Review requests contain actual author references and complete recent prose; each chapter has its own selectable report');
@@ -531,6 +666,12 @@ try {
   assert.ok((await app.evaluate(stored('chapter-revision-pending:chapter-4'))).content.includes(incompleteRevision));
   const beforePendingReview = requests.length;
   assert.match(await text(), /修订稿已保存，等待复审/);
+  const comparison = '[data-testid=chapter-revision-comparison]';
+  const originalPane = '[data-testid=chapter-revision-original]';
+  const candidatePane = '[data-testid=chapter-revision-candidate]';
+  const paneContent = selector => app.evaluate('document.querySelector(' + JSON.stringify(selector) + ').textContent');
+  assert.equal(await paneContent(originalPane), authorDraft);
+  assert.equal(await paneContent(candidatePane), authorDraft.replace(signedAlone, incompleteRevision));
   await app.textButton('继续复审', pane);
   await app.waitFor('document.querySelector("[data-testid=chapter-revision-findings]")?.innerText.includes("改稿仍未交代另一位签收人")', 'candidate findings show the remaining issue');
   assert.equal(requests.length, beforePendingReview + 1, 'retry reviews the saved edits without asking for a new rewrite');
@@ -539,6 +680,18 @@ try {
   await app.evaluate('document.querySelector("[data-testid=chapter-revision-findings] .ant-card").scrollIntoView({block:"nearest",behavior:"instant"})');
   await shot('workbench-revision-findings');
   check('A blocked revision shows the remaining issue and source text while the original draft stays saved');
+  const originalReport = await app.evaluate(stored('chapter-reviews') + '.find(r=>r.chapter===4)');
+  const storedCandidate = stored('chapter-revision-candidate:chapter-4');
+  const originalNode = projectExpr + '.metadata.storyNodes.find(n=>n.id==="chapter-4")';
+  const beforeDecline = requests.length;
+  const declinedAt = await app.evaluate(storedCandidate + '.timestamp');
+  await app.textButton('重新评审候选稿', comparison);
+  await app.waitFor(storedCandidate + '.timestamp!==' + JSON.stringify(declinedAt), 'independent rejection saved');
+  assert.equal(requests.length, beforeDecline + 1);
+  assert.equal(await app.evaluate(originalNode + '.content'), authorDraft);
+  assert.deepEqual(await app.evaluate(stored('chapter-reviews') + '.find(r=>r.chapter===4)'), originalReport);
+  assert.equal(await paneContent(candidatePane), authorDraft.replace(signedAlone, incompleteRevision));
+  check('Independent review can still reject the candidate and preserves the original prose and its review');
   assert.deepEqual(requests[beforeGatewayRetry], requests[beforeGatewayRetry + 1], 'gateway recovery retries the same revision once');
   offerIncompleteRevision = false;
   offerRevision = true;
@@ -555,14 +708,12 @@ try {
   })()`);
   const beforeWorkbenchRevision = requests.length;
   const focusText = '本轮核对两名签收人，保留前文的回执记录。';
+  flagCorrectedRevision = true;
   await app.click('[data-testid=chapter-review-panel] .ant-collapse-header');
   await fill('[data-testid=chapter-revision-focus]', focusText);
   await app.textButton('审读并修订', pane);
-  await app.waitFor(`document.querySelector(${JSON.stringify(pane)}).innerText.includes('修订稿已通过复审并保存')`, 'successful workbench revision');
-  const workbenchChapter = await app.evaluate(projectExpr + '.metadata.storyNodes.find(n=>n.id==="chapter-4")');
-  assert.equal(workbenchChapter.content, authorDraft.replace(signedAlone, '本次两人共同签收回执。'));
-  assert.equal(await app.evaluate(stored('chapter-revision:chapter-4') + '.before'), authorDraft);
-  assert.equal(await app.evaluate(stored('chapter-reviews') + '.find(r=>r.chapter===4).status'), 'reviewed');
+  await app.waitFor(storedCandidate + '?.content.includes(' + JSON.stringify(correctedRevision) + ')', 'guided review rejects a corrected candidate');
+  assert.equal(await app.evaluate(originalNode + '.content'), authorDraft);
   assert.deepEqual(requests.slice(beforeWorkbenchRevision).map(body=>body.messages[0].content.match(/小说责任编辑|认真通读作品的小说编辑/)?.[0]), ['小说责任编辑', '认真通读作品的小说编辑']);
   assert.equal(requests[beforeWorkbenchRevision].thinking.type, 'disabled', 'transport cancellation triggers compact recovery');
   assert.ok(requests[beforeWorkbenchRevision].messages[1].content.includes(incompleteRevision), 'retry revises the current saved candidate');
@@ -570,10 +721,93 @@ try {
   const candidateReviewPrompt = requests[beforeWorkbenchRevision + 1].messages[1].content;
   assert.ok(!candidateReviewPrompt.includes('本次只有一人签收，违反值班室两人签收的规则。'), 'candidate review does not reintroduce a stale finding from the original draft');
   assert.ok(candidateReviewPrompt.includes('改稿仍未交代另一位签收人。'), 'candidate review revisits the last revision issue');
+  const candidateSnapshot = await app.evaluate(storedCandidate);
+  const candidateBody = authorDraft.replace(signedAlone, correctedRevision);
+  await app.waitFor(`document.querySelector('${candidatePane}')?.textContent === ${JSON.stringify(candidateBody)}`, 'comparison updates to the new candidate');
+  assert.equal(await app.evaluate(`document.querySelectorAll('${comparison}').length`), 1);
+  assert.equal(await paneContent(originalPane), authorDraft);
+  assert.equal(await paneContent(candidatePane), candidateBody);
+  for (const [theme, width, parallel] of [['light', 900, true], ['dark', 1366, false]]) {
+    await app.evaluate(`(async()=>{(await import('/src/stores/settingsStore.ts')).useSettingsStore.getState().setTheme(${JSON.stringify(theme)})})()`);
+    await app.call('Emulation.setDeviceMetricsOverride', { width, height: 640, deviceScaleFactor: 1, mobile: false });
+    await app.waitFor(`innerWidth===${width} && document.querySelector("#novel-narrative-pane").classList.contains("novel-workspace__workbench--full")===${parallel}`, 'comparison viewport at ' + width);
+    const coords = await app.evaluate(`(() => {
+      const a=document.querySelector('${originalPane}'), b=document.querySelector('${candidatePane}');
+      return { theme:document.documentElement.getAttribute('data-theme'), sameRow:a.offsetTop===b.offsetTop,
+        visibleWidth:document.querySelector('${comparison}').clientWidth, rootOverflow:document.documentElement.scrollWidth>innerWidth+1 };
+    })()`);
+    assert.equal(coords.theme, theme);
+    assert.equal(coords.sameRow, parallel, 'comparison stacks below the two-column width');
+    assert.ok(coords.visibleWidth > 240);
+    assert.equal(coords.rootOverflow, false);
+    await app.evaluate(`document.querySelector('${comparison}').scrollIntoView({block:"start",behavior:"instant"})`);
+    await shot('chapter-comparison-' + theme);
+  }
+  await app.call('Emulation.setDeviceMetricsOverride', { width: 900, height: 600, deviceScaleFactor: 1, mobile: false });
+  const startHeldCandidateReview = async () => {
+    const requestCount = requests.length;
+    let release;
+    holdCandidateReview = new Promise(resolve => { release = resolve; });
+    await app.textButton('重新评审候选稿', comparison);
+    const reviewDeadline = Date.now() + 10000;
+    while (requests.length === requestCount && Date.now() < reviewDeadline) await app.delay(100);
+    assert.equal(requests.length, requestCount + 1);
+    await app.waitFor('document.querySelector("[data-testid=chapter-review-panel] [role=status]")?.innerText.includes("正在复审修订稿")', 'independent candidate review progress');
+    return () => { release(); holdCandidateReview = undefined; };
+  };
+  const finishStoppedReview = await startHeldCandidateReview();
+  await app.textButton('停止生成', pane);
+  finishStoppedReview();
+  await app.delay(200);
+  assert.deepEqual(await app.evaluate(storedCandidate), candidateSnapshot);
+  assert.equal(await app.evaluate(originalNode + '.content'), authorDraft);
+
+  const finishStaleReview = await startHeldCandidateReview();
+  const newerCandidate = candidateBody + '\n\n值班员把回执放进夹板。';
+  const writeCandidate = snapshot => app.evaluate(`(async () => {
+    const { NarrativeRepository } = await import('/src/services/novel/narrative-repository.ts');
+    const { textFingerprint } = await import('/src/services/novel/writing-context.ts');
+    const saved = ${JSON.stringify(snapshot)};
+    saved.review.contentFingerprint = textFingerprint(saved.content);
+    new NarrativeRepository(${JSON.stringify(novelId)}).saveCustomData('chapter-revision-candidate:chapter-4', saved);
+  })()`);
+  await writeCandidate({ ...candidateSnapshot, content: newerCandidate });
+  finishStaleReview();
+  await app.waitFor(`document.querySelector(${JSON.stringify(pane)}).innerText.includes('候选稿已改变')`, 'stale candidate result rejected');
+  assert.equal(await paneContent(candidatePane), newerCandidate);
+  assert.equal(await app.evaluate(storedCandidate + '.content'), newerCandidate);
+  assert.equal(await app.evaluate(originalNode + '.content'), authorDraft);
+  await writeCandidate(candidateSnapshot);
+  await app.waitFor(`document.querySelector('${candidatePane}')?.textContent === ${JSON.stringify(candidateBody)}`, 'original candidate restored for approval');
+
+  const beforeIndependent = requests.length;
+  await app.textButton('重新评审候选稿', comparison);
+  await app.waitFor(`document.querySelector(${JSON.stringify(pane)}).innerText.includes('修订稿已通过复审并保存')`, 'independent review approves the same candidate');
+  const independent = requests.slice(beforeIndependent);
+  assert.equal(independent.length, 1);
+  assert.match(independent[0].messages[0].content, /认真通读作品的小说编辑/);
+  const labeledCandidate = candidateBody.split('\n\n').map((p, i) => '[C' + (i + 1) + ']\n' + p).join('\n\n');
+  assert.equal(independent[0].messages[1].content.split('【待审第5章完整正文，C编号】\n')[1], labeledCandidate);
+  assert.equal(await app.evaluate(originalNode + '.content'), candidateBody);
+  assert.equal(await app.evaluate(stored('chapter-revision:chapter-4') + '.before'), authorDraft);
+  assert.equal(await app.evaluate(stored('chapter-reviews') + '.find(r=>r.chapter===4).status'), 'reviewed');
   assert.equal(await app.evaluate('!!document.querySelector("[data-testid=chapter-revision-findings]")'), false, 'applied candidate no longer appears as unresolved');
   await shot('workbench-revised');
-  check('At 900px, Review and revise uses the current report, retains a blocked draft and adopts a checked revision with a restorable backup');
+  check('The comparison displays both exact drafts in light and dark layouts, and independent approval applies only the displayed candidate');
+  check('Stopping a candidate review or replacing the candidate during review preserves the original and the current candidate record');
 
+  await app.click('[data-testid=novel-workbench-expand]');
+  await app.waitFor('!document.querySelector(".novel-workspace__editor").hidden', 'chapter editor for restoration');
+  await app.textButton('AI工具', '[data-testid=chapter-actions]');
+  await app.waitFor('!!document.querySelector("[data-menu-id$=restore_revision]")?.getClientRects().length', 'restore menu item');
+  await app.click('[data-menu-id$=restore_revision]');
+  await app.waitFor(originalNode + '.content===' + JSON.stringify(authorDraft), 'restored original chapter text');
+  assert.equal(await app.evaluate('document.querySelector("textarea[placeholder=\\"章节正文...\\"]").value'), authorDraft);
+  check('Restoring a revision from the editor restores the original in both the textarea and persisted manuscript');
+
+  await app.click('[data-testid=novel-workbench-toggle]');
+  await app.textButton('重新评审候选稿', comparison);
+  await app.waitFor(originalNode + '.content===' + JSON.stringify(candidateBody), 'reapply restored candidate');
   const afterApproval = requests.length;
   const proseFocus = '把共同签收写成具体动作。';
   await fill('[data-testid=chapter-revision-focus]', proseFocus);
@@ -677,6 +911,121 @@ try {
   await app.waitFor(`Math.abs(${width} - ${splitWidth}) < 2`, 'restored split workbench');
   assert.equal(await app.evaluate('document.querySelector(".novel-workspace__editor").hidden'), false);
   check('Expanded knowledge graph and chapter review preserve the selected tab and restore the original split');
+
+  // Fill a few later chapters to place the comparison across two review batches.
+  const distant = affectedPassages.slice(0, 2).join('\n\n');
+  const other = affectedPassages[2] + '\n\n' + applicationOutcome + '\n\n她按时收好钥匙。';
+  await app.evaluate(`(async () => {
+    const { useProjectStore } = await import('/src/stores/projectStore.ts');
+    for (let order = 5; order < 10; order++) {
+      const content = order === 7 ? ${JSON.stringify(applicationPlan)} : order === 8 ? ${JSON.stringify(distant)}
+        : order === 9 ? ${JSON.stringify(other)} : '林岚核对第' + order + '次交接。';
+      useProjectStore.getState().updateStoryNode(${JSON.stringify(novelId)}, 'chapter-'+order, {content,wordCount:content.length,status:'drafting'});
+    }
+  })()`);
+  const manuscriptState = stored('manuscript-review');
+  const manuscriptPanel = '[data-testid=manuscript-review-panel]';
+  const nodeAt = order => projectExpr + '.metadata.storyNodes.find(n=>n.id==="chapter-' + order + '")';
+  const originalNodes = await app.evaluate(projectExpr + '.metadata.storyNodes');
+  assert.equal(originalNodes.filter(node => node.nodeType === 'chapter' && node.content?.trim()).length, 10);
+  const beforeManuscript = requests.length;
+  await open('quality', 'manuscriptReview');
+  await app.textButton('审读全部已写章节', manuscriptPanel);
+  await app.waitFor(`document.querySelector('${manuscriptPanel} .ant-alert-error')?.innerText.includes('400')`, 'whole-book second batch stops on a provider failure');
+  assert.equal((await app.evaluate(manuscriptState)).reading.length, 1);
+  await app.textButton('继续审读整稿', manuscriptPanel);
+  await app.waitFor(manuscriptState + '?.finishedAt', 'resumed manuscript review');
+  const savedManuscript = await app.evaluate(manuscriptState);
+  assert.equal(savedManuscript.chapterCount, 10);
+  assert.equal(savedManuscript.reading.length, 2);
+  assert.equal(new Set(savedManuscript.reading.flatMap(batch => batch.notes.map(note => note.passage.chapterId))).size, 10);
+  const readingRequests = requests.slice(beforeManuscript).filter(req => req.messages[0].content.includes('【整稿审读·正文】'));
+  assert.deepEqual(readingRequests.map(req => req.max_tokens), [12288, 24576, 24576, 24576]);
+  assert.deepEqual(readingRequests[0].messages, readingRequests[1].messages);
+  assert.equal(requests.slice(beforeManuscript).filter(req => req.messages[0].content.includes('【整稿审读·跨章核对】')).length, 2);
+  assert.equal(requests.slice(beforeManuscript).filter(req => req.messages[0].content.includes('【整稿审读·核对意见】')).length, 2);
+  assert.deepEqual(savedManuscript.comparisons[0][0].evidence.map(citation => citation.quote), [ledgerBefore, affectedPassages[0]]);
+  assert.deepEqual(await app.evaluate(projectExpr + '.metadata.storyNodes'), originalNodes);
+  await app.waitFor(`document.querySelector('${manuscriptPanel}')?.innerText.includes('已审读 10 章正文')`, '10 chapters shown in final report');
+  assert.equal(await app.evaluate(`document.querySelector('${manuscriptPanel} [data-testid=manuscript-finding]').innerText.includes('重点修订')`), true);
+  assert.equal(savedManuscript.audits[0].merged, 1);
+  assert.equal(savedManuscript.audits[0].covered[0].evidence[0].quote, applicationOutcome);
+  assert.equal(savedManuscript.audits[0].findings.find(finding => finding.problem.includes('窗口登记时间')).priority, 'uncertain');
+  assert.doesNotMatch(await text(), /申请递交尚待交代/);
+  await app.click('[data-testid=manuscript-covered-findings] .ant-collapse-header');
+  await app.waitFor(`document.querySelector('[data-testid=manuscript-covered-findings]')?.innerText.includes(${JSON.stringify(applicationOutcome)})`, 'suppressed issue retains its later passage');
+  await shot('manuscript-review');
+  await app.click(manuscriptPanel + ' [data-testid=manuscript-finding] button[aria-label^="查看原文 第9章"]');
+  await app.waitFor('document.querySelector("[data-testid=reader-cited-passage]")?.textContent===' + JSON.stringify(affectedPassages[0]), 'reader highlights the distant citation');
+  await shot('manuscript-citation');
+  await app.click('button[aria-label="关闭"]:has(.anticon-close)');
+  check('Manuscript review resumes a saved batch after provider failure, checks both batches together, rejects fabricated citations and locates the actual passage without changing prose');
+  check('The final review merges repeated issues, sorts priorities and hides an answered issue only after verifying a later cited passage');
+
+  await open('quality', 'chapterReview');
+  await choose(pane + ' .ant-select input', '第1章 · 作者章节1');
+  const beforeSource = await app.evaluate(nodeAt(0) + '.content');
+  const currentSource = beforeSource.replace(ledgerBefore, ledgerAfter);
+  await app.evaluate(`(async () => {
+    const { NarrativeRepository } = await import('/src/services/novel/narrative-repository.ts');
+    new NarrativeRepository(${JSON.stringify(novelId)}).saveChapterRevisionBackup(
+      'chapter-0', '这是一份更早的 AI 备份。', ${JSON.stringify(beforeSource)},
+    );
+  })()`);
+  await fill('textarea[placeholder="章节正文..."]', currentSource);
+  await app.textButton('保存', '[data-testid=chapter-actions]');
+  await app.waitFor(nodeAt(0) + '.content===' + JSON.stringify(currentSource), 'first chapter change saved');
+  assert.equal(await app.evaluate(stored('chapter-edit-baseline:chapter-0')), beforeSource);
+  await open('quality', 'manuscriptReview');
+  assert.match(await text(), /正文已改动/);
+  assert.equal(await app.evaluate('document.querySelectorAll("[data-testid=manuscript-review-panel] button[aria-label^=查看原文]").length'), 0);
+  check('Editing the manuscript marks the earlier report stale and disables navigation from its old citations');
+
+  const impactPanel = '[data-testid=chapter-impact-panel]';
+  const impactState = stored('chapter-impact:chapter-0');
+  await open('quality', 'chapterImpact');
+  await app.textButton('检查后文影响', impactPanel);
+  await app.waitFor(impactState + '?.finishedAt', 'impact report saved');
+  const storedImpact = await app.evaluate(impactState);
+  assert.equal(storedImpact.checkedChapters, 9);
+  assert.deepEqual(storedImpact.findings.map(f => f.target.quote), affectedPassages);
+  await app.waitFor(`document.querySelectorAll('${impactPanel} [data-testid=chapter-impact-finding]').length === 3`, 'all three findings visible');
+  const impactPreview = await text();
+  for (const quote of [ledgerBefore, ledgerAfter, ...affectedPassages, ...correctedPassages]) assert.ok(impactPreview.includes(quote));
+  assert.equal(await app.evaluate(nodeAt(8) + '.content'), distant);
+  assert.equal(await app.evaluate(nodeAt(9) + '.content'), other);
+  await app.evaluate("document.querySelector('[data-testid=chapter-impact-finding]').scrollIntoView({block:'start'})");
+  await shot('chapter-impact');
+  for (const index of [0, 1]) {
+    await app.textButton('采纳此处修订', impactPanel + ' .ant-list-item:nth-child(' + (index + 1) + ')');
+    await app.waitFor(impactState + '.findings[' + index + '].decision==="applied"', 'accepted exact impact edit ' + index);
+  }
+  await app.textButton('保留此处原文', impactPanel + ' .ant-list-item:nth-child(3)');
+  await app.waitFor(impactState + '.findings[2].decision==="kept"', 'author retained another passage');
+  assert.equal(await app.evaluate(nodeAt(8) + '.content'), correctedPassages.slice(0, 2).join('\n\n'));
+  assert.equal(await app.evaluate(nodeAt(8) + '.status'), 'revising');
+  assert.equal(await app.evaluate(nodeAt(9) + '.content'), other);
+  assert.equal(await app.evaluate(stored('chapter-revision:chapter-8') + '.before'), [correctedPassages[0], affectedPassages[1]].join('\n\n'));
+  assert.equal(await app.evaluate(stored('chapter-edit-baseline:chapter-0')), beforeSource);
+  check('Cross-chapter revisions use the actual old and new story detail, preview three exact affected passages and persist only the individually accepted edits, even when earlier edits shift offsets');
+
+  const beforeRecheck = await app.evaluate(projectExpr + '.metadata.storyNodes');
+  await app.textButton('复查本轮修改', impactPanel);
+  await app.waitFor(impactState + '?.recheck?.results.length===2', 'impact recheck saved for both accepted edits');
+  assert.deepEqual((await app.evaluate(impactState + '.recheck.results')).map(result => result.status), ['resolved', 'needs-review']);
+  await app.waitFor('document.querySelector("[data-testid=chapter-impact-recheck-summary]")?.innerText.includes("1 处已解决，1 处待核对")', 'recheck summary is shown');
+  assert.deepEqual(await app.evaluate(projectExpr + '.metadata.storyNodes'), beforeRecheck);
+  check('Batch recheck reads the saved revisions, exposes resolved and remaining concerns, and leaves all chapter contents intact');
+
+  await app.evaluate(`(async () => {
+    const { useProjectStore } = await import('/src/stores/projectStore.ts');
+    useProjectStore.getState().updateStoryNode(${JSON.stringify(novelId)}, 'chapter-9', { content: ${JSON.stringify(other + '她关了灯。')} });
+  })()`);
+  await app.waitFor(`document.querySelector('${impactPanel}')?.innerText.includes('正文已改变，请重新检查后文')`, 'external edit invalidates impact report');
+  assert.doesNotMatch(await text(), /采纳此处修订|将当前版设为基准/);
+  assert.equal(await app.evaluate('!!document.querySelector("[data-testid=chapter-impact-recheck-summary]")'), false);
+  check('A further prose edit invalidates the impact report before any suggestion can overwrite the edited chapter');
+
   assert.deepEqual(external, []); assert.deepEqual(app.errors, []);
   report.result = 'passed';
 } catch (error) {

@@ -23,6 +23,7 @@ import { AutopilotEngine } from '@/services/novel/autopilot-engine';
 import type { AutopilotEvent } from '@/services/novel/autopilot-engine';
 import { NarrativeRepository } from '@/services/novel/narrative-repository';
 import { getNovelChapters } from '@/services/novel/writing-context';
+import type { ManuscriptExcerpt } from '@/services/novel/manuscript-review';
 import { StoryTreeService, type StoryTreeNode } from '@/services/novel/story-tree';
 import type { NovelChapter, NovelMetadata } from '@/types';
 import type { StoryNode, StoryNodeType } from '@/types/narrative';
@@ -297,6 +298,7 @@ const NovelView: React.FC = () => {
   const fullWorkbench = narrowWindow || expandedWorkbench;
   const [exportOpen, setExportOpen] = useState(false);
   const [readerOpen, setReaderOpen] = useState(false);
+  const [readerExcerpt, setReaderExcerpt] = useState<ManuscriptExcerpt | null>(null);
   const [infoOpen, setInfoOpen] = useState(false);
   const [videoOpen, setVideoOpen] = useState(false);
   const [collapsedVolumes, setCollapsedVolumes] = useState<Set<string>>(new Set());
@@ -973,6 +975,15 @@ const NovelView: React.FC = () => {
                           else setExpandedWorkbench(expanded => !expanded);
                         }}
                         narrow={narrowWindow}
+                        onLocateExcerpt={excerpt => {
+                          const chapter = chapters.find(item => item.id === excerpt.chapterId);
+                          if (chapter?.content.slice(excerpt.start, excerpt.start + excerpt.quote.length) !== excerpt.quote) {
+                            message.warning(t('manuscriptReview.stale'));
+                            return;
+                          }
+                          setReaderExcerpt(excerpt);
+                          setReaderOpen(true);
+                        }}
                         onSelectChapter={index => { const chapter = chapters.find(c => c.order === index); if (chapter) setActiveChapterId(chapter.id); }}
                       />
                     </div>
@@ -1014,7 +1025,7 @@ const NovelView: React.FC = () => {
                       size="small"
                       icon={<ReadOutlined />}
                       disabled={chapters.filter((c) => c.content).length === 0}
-                      onClick={() => setReaderOpen(true)}
+                      onClick={() => { setReaderExcerpt(null); setReaderOpen(true); }}
                     >
                       {t('reader.title')}
                     </Button>
@@ -1054,8 +1065,9 @@ const NovelView: React.FC = () => {
         <ReaderPanel
           title={activeProject.title}
           chapters={chapters}
-          initialChapterId={activeChapterId}
-          onClose={() => setReaderOpen(false)}
+          initialChapterId={readerExcerpt?.chapterId ?? activeChapterId}
+          initialExcerpt={readerExcerpt}
+          onClose={() => { setReaderOpen(false); setReaderExcerpt(null); }}
         />
       )}
       {activeProjectId && (

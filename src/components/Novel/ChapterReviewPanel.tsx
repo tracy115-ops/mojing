@@ -34,7 +34,7 @@ const ChapterReviewPanel: React.FC<{ novelId: string; chapterIndex?: number; onS
   const selectedId = selected?.id;
   useEffect(() => { setRevisionFocus(''); }, [selectedId]);
   const latestReview = history.find(r => r.chapter === selected?.order);
-  const selectChapter = (index: number) => { setSelectedChapter(index); onSelectChapter?.(index); };
+  const selectChapter = (index: number) => { setNotice(undefined); setSelectedChapter(index); onSelectChapter?.(index); };
 
   useEffect(() => {
     setHistory(reviewer.loadHistory());
@@ -64,9 +64,10 @@ const ChapterReviewPanel: React.FC<{ novelId: string; chapterIndex?: number; onS
   const selectedReference = selected && project && novelMeta ? reviewer.buildContext(selected.order, contextFor(selected)) : undefined;
   const pendingRevision = selected && selectedReference !== undefined
     ? reviewer.loadPendingRevision(selected.id, selected.content, selectedReference) : null;
-  const candidateReview = selected && selectedReference !== undefined
-    ? reviewer.loadCurrentRevisionCandidate(selected.id, selected.content, selectedReference)?.review : undefined;
-  const hasPendingCandidate = candidateReview?.status === 'needs-revision';
+  const reviewedCandidate = selected && selectedReference !== undefined
+    ? reviewer.loadCurrentRevisionCandidate(selected.id, selected.content, selectedReference) : null;
+  const revisionCandidate = pendingRevision ?? reviewedCandidate;
+  const candidateReview = pendingRevision ? undefined : reviewedCandidate?.review;
   const renderFindings = (report: ChapterReviewReport) => report.findings.map((finding, index) => (
     <Card size="small" key={index}>
       <Tag color={finding.basis === 'uncertain' ? 'default' : finding.severity === 'critical' ? 'error' : finding.severity === 'major' ? 'warning' : 'default'}>
@@ -85,28 +86,32 @@ const ChapterReviewPanel: React.FC<{ novelId: string; chapterIndex?: number; onS
     setStage(null);
   };
 
-  const handleReview = async (revise: boolean, resume = false) => {
-    if (!selected || controllerRef.current) return;
+  const handleReview = async (mode: 'original' | 'revise' | 'candidate') => {
+    if (!selected || controllerRef.current || !hasEndpoint) return;
+    const displayedCandidate = mode === 'candidate' ? revisionCandidate?.content : undefined;
+    if (mode === 'candidate' && displayedCandidate === undefined) return;
     const current = () => readSavedChapterForReview(novelId, selected.id);
     const target = current();
     if (!target?.chapter.content.trim()) return;
-    if (resume && !reviewer.loadPendingRevision(selected.id, target.chapter.content, reviewer.buildContext(target.chapter.order, target.context))) return;
     const controller = new AbortController();
     controllerRef.current = controller;
-    let currentStage: ChapterReviewStage = 'reviewingProse';
+    let currentStage: ChapterReviewStage = mode === 'candidate' ? 'reviewingRevision' : 'reviewingProse';
     setNotice(undefined);
     setStage(currentStage);
+    const applyRevision = (content: string) => useProjectStore.getState().updateStoryNode(novelId, selected.id,
+      { content, wordCount: content.length, status: 'drafting' });
     try {
-      const result = await reviewer.reviewDraft(target, {
-        current, reuseReview: revise, signal: controller.signal,
-        revisionFocus: revise && !resume ? revisionFocus : undefined,
-        onStage: next => { currentStage = next; setStage(next); },
-        applyRevision: revise ? content => useProjectStore.getState().updateStoryNode(novelId, selected.id,
-          { content, wordCount: content.length, status: 'drafting' }) : undefined,
-      });
+      const result = displayedCandidate !== undefined
+        ? await reviewer.reviewRevisionCandidate(target, displayedCandidate, { current, signal: controller.signal, applyRevision })
+        : await reviewer.reviewDraft(target, {
+          current, reuseReview: mode === 'revise', signal: controller.signal,
+          revisionFocus: mode === 'revise' ? revisionFocus : undefined,
+          onStage: next => { currentStage = next; setStage(next); },
+          applyRevision: mode === 'revise' ? applyRevision : undefined,
+        });
       if (controller.signal.aborted) return;
       if (result.revised) setNotice({ type: 'success', text: t('novel.editor.autoRevisionApplied') });
-      else if (revise && result.report.status === 'needs-revision') setNotice({ type: 'warning', text: t('novel.editor.autoRevisionRetained') });
+      else if (mode !== 'original' && result.report.status === 'needs-revision') setNotice({ type: 'warning', text: t('novel.editor.autoRevisionRetained') });
     } catch (error) {
       if (!controller.signal.aborted) {
         const detail = error instanceof Error ? error.message : String(error);
@@ -132,10 +137,10 @@ const ChapterReviewPanel: React.FC<{ novelId: string; chapterIndex?: number; onS
           <Text type="secondary" role="status">{t('novel.editor.' + stage)}</Text>
           <Button size="small" onClick={stopReview}>{t('novel.stopGeneration')}</Button>
         </Space> : <Space wrap>
-          <Button size="small" onClick={() => void handleReview(false)} disabled={!hasEndpoint || !selected?.content.trim()}>
+          <Button size="small" onClick={() => void handleReview('original')} disabled={!hasEndpoint || !selected?.content.trim()}>
             {t('chapterReview.runReview')}
           </Button>
-          <Button size="small" type="primary" onClick={() => void handleReview(true)} disabled={!hasEndpoint || !selected?.content.trim()}>
+          <Button size="small" type="primary" onClick={() => void handleReview('revise')} disabled={!hasEndpoint || !selected?.content.trim()}>
             {t('chapterReview.reviewAndRevise')}
           </Button>
         </Space>}
@@ -143,9 +148,6 @@ const ChapterReviewPanel: React.FC<{ novelId: string; chapterIndex?: number; onS
       <div style={{ flex: 1, overflow: 'auto', padding: 12 }}>
         <Select aria-label={t('workbench.review.selectChapter')} value={selected?.order} onChange={selectChapter} disabled={loading}
           style={{ width: '100%' }} options={chapters.map(c => ({ value: c.order, label: t('novel.chapterOrder', { order: c.order + 1 }) + ' · ' + c.title }))} />
-        {pendingRevision && !loading && <Alert showIcon type="info" style={{ marginTop: 8 }}
-          message={t('chapterReview.revisionReady')}
-          action={<Button size="small" disabled={!hasEndpoint} onClick={() => void handleReview(true, true)}>{t('chapterReview.resumeRevision')}</Button>} />}
         <p><Text type="secondary">{t('novel.editor.reviewLimit')}</Text></p>
         {selected?.content.trim() && <Collapse size="small" style={{ marginBottom: 8 }} items={[{
           key: 'focus', label: t('chapterReview.revisionFocus'),
@@ -154,15 +156,38 @@ const ChapterReviewPanel: React.FC<{ novelId: string; chapterIndex?: number; onS
             maxLength={1500} autoSize={{ minRows: 2, maxRows: 6 }} />,
         }]} />}
         {notice && <Alert showIcon type={notice.type} message={notice.text} />}
+        {selected && revisionCandidate && <Card size="small" className="chapter-revision-comparison" key={'drafts:' + selected.id}
+          data-testid="chapter-revision-comparison">
+          <div className="chapter-revision-comparison__heading">
+            <Text strong>{t('chapterReview.compareDrafts')}</Text>
+            <Button size="small" disabled={!hasEndpoint || loading} onClick={() => void handleReview('candidate')}>
+              {t(pendingRevision ? 'chapterReview.resumeRevision' : 'chapterReview.rereviewCandidate')}
+            </Button>
+          </div>
+          {pendingRevision && <Text>{t('chapterReview.revisionReady')} </Text>}
+          <Text type="secondary">{t('chapterReview.candidateApplyHelp')}</Text>
+          <div className="chapter-revision-comparison__drafts">
+            {[
+              { label: t('chapterReview.savedOriginal'), text: selected.content, testId: 'chapter-revision-original' },
+              { label: t('chapterReview.candidateDraft'), text: revisionCandidate.content, testId: 'chapter-revision-candidate' },
+            ].map(({ label, text, testId }) => (
+              <div key={testId}>
+                <Text strong>{label}</Text>
+                <div className="chapter-revision-comparison__text" data-testid={testId}
+                  tabIndex={0} role="region" aria-label={label}>{text}</div>
+              </div>
+            ))}
+          </div>
+        </Card>}
+        {candidateReview?.status === 'needs-revision' && <Collapse size="small" key={selectedId} defaultActiveKey={['candidate']} items={[{
+          key: 'candidate', label: t('chapterReview.pendingCandidate'),
+          children: <div data-testid="chapter-revision-findings" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <Text type="secondary">{t('chapterReview.pendingCandidateHelp')}</Text>
+            {renderFindings(candidateReview)}
+          </div>,
+        }]} />}
         {!latestReview ? <Empty description={t('chapterReview.empty')} image={Empty.PRESENTED_IMAGE_SIMPLE} /> : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            {hasPendingCandidate && <Collapse size="small" key={selectedId} defaultActiveKey={['candidate']} items={[{
-              key: 'candidate', label: t('chapterReview.pendingCandidate'),
-              children: <div data-testid="chapter-revision-findings" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <Text type="secondary">{t('chapterReview.pendingCandidateHelp')}</Text>
-                {renderFindings(candidateReview)}
-              </div>,
-            }]} />}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 8 }}>
             <div>
               <Text>{t('chapterReview.chapterN', { chapter: latestReview.chapter + 1 })}</Text>
               <p style={{ margin: '6px 0' }}><Tag color={isCurrent(latestReview) && latestReview.status === 'needs-revision' ? 'warning' : 'default'}>{t(statusLabel(latestReview))}</Tag></p>
@@ -171,7 +196,7 @@ const ChapterReviewPanel: React.FC<{ novelId: string; chapterIndex?: number; onS
             {renderFindings(latestReview)}
             {history.length > 1 && <Card size="small" title={t('chapterReview.history')}>
               {[...history].sort((a, b) => a.chapter - b.chapter).slice(-10).map(report => (
-                <p key={report.chapter}><Button type="link" size="small" onClick={() => selectChapter(report.chapter)}>{t('novel.chapterOrder', { order: report.chapter + 1 })}</Button> · {t(statusLabel(report))}</p>
+                <p key={report.chapter}><Button type="link" size="small" onClick={() => selectChapter(report.chapter)} disabled={loading}>{t('novel.chapterOrder', { order: report.chapter + 1 })}</Button> · {t(statusLabel(report))}</p>
               ))}
             </Card>}
           </div>

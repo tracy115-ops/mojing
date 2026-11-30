@@ -302,3 +302,88 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.chapter-revision-comparison {
+  margin-block: 8px;
+}
+
+.chapter-revision-comparison__heading {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px 8px;
+  margin-block-end: 6px;
+}
+
+.chapter-revision-comparison__drafts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: 8px;
+  margin-block-start: 8px;
+}
+
+.chapter-revision-comparison__text {
+  max-height: clamp(9rem, 40vh, 22rem);
+  overflow: auto;
+  margin-block-start: 4px;
+  padding: 8px;
+  border: 1px solid var(--border-secondary);
+  border-radius: 4px;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.manuscript-review {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: 100%;
+  min-width: 0;
+  overflow: auto;
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+
+.manuscript-review__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.manuscript-review__card,
+.manuscript-review__progress,
+.manuscript-review__evidence {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.manuscript-review__locate {
+  justify-self: start;
+  max-width: 100%;
+  height: auto;
+  padding: 0;
+  white-space: normal;
+  text-align: start;
+}
+
+.manuscript-review__quote {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 4px;
+  border-inline-start: 2px solid var(--border-secondary);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  white-space: pre-wrap;
+}
+
+.manuscript-review__highlight {
+  background: var(--bg-active);
+  color: var(--text-primary);
+  text-decoration: underline var(--accent-primary);
+}

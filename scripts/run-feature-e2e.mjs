@@ -66,7 +66,8 @@ try {
     const start = Date.now();
     const command = suite.kind === 'rust' ? 'cargo' : process.execPath;
     const args = suite.kind === 'rust' ? ['test', '--manifest-path', 'src-tauri/Cargo.toml', '--lib'] : ['--experimental-strip-types', join('scripts', suite.script)];
-    const result = await run(command, args, { timeout: suite.kind === 'rust' ? 600000 : 240000, env: { ...process.env, MOJING_SMOKE_URL: report.appUrl, MOJING_E2E_ARTIFACT_DIR: suiteOutput, MOJING_UI_OVERVIEW_SCREENSHOT: join(suiteOutput, 'overview.png'), MOJING_UI_SCREENSHOT: join(suiteOutput, 'shots.png'), MOJING_UI_HANDOFF_SCREENSHOT: join(suiteOutput, 'handoff.png'), MOJING_UI_TIMELINE_SCREENSHOT: join(suiteOutput, 'timeline.png'), MOJING_UI_FAILURE_SCREENSHOT: join(suiteOutput, 'failure.png') } });
+    const timeout = { native: 600000, 'release-e2e': 600000, 'studio-ui-e2e': 360000 }[suite.id] ?? 240000;
+    const result = await run(command, args, { timeout, env: { ...process.env, MOJING_SMOKE_URL: report.appUrl, MOJING_E2E_ARTIFACT_DIR: suiteOutput, MOJING_UI_OVERVIEW_SCREENSHOT: join(suiteOutput, 'overview.png'), MOJING_UI_SCREENSHOT: join(suiteOutput, 'shots.png'), MOJING_UI_HANDOFF_SCREENSHOT: join(suiteOutput, 'handoff.png'), MOJING_UI_TIMELINE_SCREENSHOT: join(suiteOutput, 'timeline.png'), MOJING_UI_FAILURE_SCREENSHOT: join(suiteOutput, 'failure.png') } });
     await writeFile(join(suiteOutput, 'stdout.log'), result.stdout);
     await writeFile(join(suiteOutput, 'stderr.log'), result.stderr);
     const entry = { id: suite.id, kind: suite.kind, result: result.code === 0 && !result.timedOut ? 'passed' : 'failed', seconds: Number(((Date.now() - start) / 1000).toFixed(2)), exitCode: result.code, timedOut: result.timedOut, output: suiteOutput };

@@ -6,6 +6,7 @@ import {
   AuditOutlined, HistoryOutlined, NodeIndexOutlined, AppstoreOutlined,
   UsergroupDeleteOutlined, RocketOutlined, SettingOutlined,
   FullscreenOutlined, FullscreenExitOutlined,
+  FileSearchOutlined, SwapOutlined,
 } from '@ant-design/icons';
 import { useTranslation } from '@/i18n';
 import { useAutopilotStore } from '@/stores/autopilotStore';
@@ -23,6 +24,8 @@ import CharacterRelationGraph from './CharacterRelationGraph';
 import KnowledgeGraphView from './KnowledgeGraphView';
 import ChapterReviewPanel from './ChapterReviewPanel';
 import AutopilotPipelineView from './AutopilotPipelineView';
+import { ChapterImpactPanel, ManuscriptReviewPanel } from './ManuscriptReviewPanel';
+import type { ManuscriptExcerpt } from '@/services/novel/manuscript-review';
 
 interface NarrativeWorkbenchProps {
   novelId: string;
@@ -32,6 +35,7 @@ interface NarrativeWorkbenchProps {
   narrow: boolean;
   onToggleExpanded: () => void;
   onSelectChapter: (index: number) => void;
+  onLocateExcerpt: (excerpt: ManuscriptExcerpt) => void;
 }
 
 type Category = 'overview' | 'characters' | 'plot' | 'quality' | 'tools';
@@ -41,7 +45,7 @@ const CATEGORY_ICONS = {
 };
 
 const NarrativeWorkbench: React.FC<NarrativeWorkbenchProps> = ({
-  novelId, totalChapters, chapterIndex, onSelectChapter, expanded, narrow, onToggleExpanded,
+  novelId, totalChapters, chapterIndex, onSelectChapter, onLocateExcerpt, expanded, narrow, onToggleExpanded,
 }) => {
   const { t } = useTranslation();
   const [category, setCategory] = useState<Category>('overview');
@@ -76,13 +80,15 @@ const NarrativeWorkbench: React.FC<NarrativeWorkbenchProps> = ({
     ],
     quality: [
       { key: 'chapterReview', icon: <AuditOutlined />, content: <ChapterReviewPanel novelId={novelId} chapterIndex={chapterIndex} onSelectChapter={onSelectChapter} /> },
+      { key: 'manuscriptReview', icon: <FileSearchOutlined />, content: <ManuscriptReviewPanel novelId={novelId} onLocate={onLocateExcerpt} /> },
+      { key: 'chapterImpact', icon: <SwapOutlined />, content: <ChapterImpactPanel novelId={novelId} onLocate={onLocateExcerpt} /> },
       { key: 'audit', icon: <BookOutlined />, content: <AntiAIDashboard novelId={novelId} chapterIndex={chapterIndex} /> },
     ],
     tools: [
       { key: 'checkpoint', icon: <HistoryOutlined />, content: <CheckpointTimeline novelId={novelId} /> },
       { key: 'autopilotPipeline', icon: <RocketOutlined />, content: <AutopilotPipelineView novelId={novelId} /> },
     ],
-  }), [novelId, totalChapters, chapterIndex, onSelectChapter]);
+  }), [novelId, totalChapters, chapterIndex, onSelectChapter, onLocateExcerpt]);
   const currentTabs = categoryTabs[category];
   const activeKey = currentTabs.some(tab => tab.key === subTab) ? subTab : currentTabs[0].key;
 
