@@ -1,0 +1,39 @@
+name: MoJing 0.3.20 macOS release build
+
+on:
+  push:
+    branches:
+      - release/v0.3.20-macos
+
+jobs:
+  build-tauri:
+    runs-on: macos-15-intel
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/v0.3.20
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Install frontend deps
+        run: npm ci
+
+      - name: Build and upload macOS installer
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v0.3.20
+          releaseName: MoJing v0.3.20
+          releaseDraft: false
+          prerelease: false
+          args: --target universal-apple-darwin
