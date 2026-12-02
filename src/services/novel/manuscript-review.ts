@@ -3,10 +3,11 @@ import type { CreativeProject, NovelChapter, NovelMetadata } from '@/types';
 import { editorialParagraphs } from './editorial-review';
 import { NarrativeRepository } from './narrative-repository';
 import { generatePlanningResponse } from './planning-generation';
-import { findPriorChapterEvidence } from './prior-chapter-evidence';
+import { findPriorChapterEvidence, type EvidenceHints } from './prior-chapter-evidence';
 import { getNovelChapters, textFingerprint } from './writing-context';
 
 export const MANUSCRIPT_REVIEW_KEY = 'manuscript-review';
+export const MANUSCRIPT_REVISIONS_KEY = 'manuscript-revisions';
 export const chapterImpactKey = (chapterId: string) => 'chapter-impact:' + chapterId;
 
 interface ManuscriptChapter extends NovelChapter {
@@ -64,8 +65,45 @@ export interface ManuscriptReview {
   chapterCount: number;
   reading: ReadingBatch[];
   comparisons: ManuscriptFinding[][];
+  auditHints?: EvidenceHints;
   audits?: FindingAudit[];
   finishedAt?: string;
+}
+
+interface ManuscriptConcern {
+  target: ManuscriptExcerpt;
+  reason: string;
+}
+
+export interface ManuscriptRevision {
+  finding: ManuscriptFinding;
+  fingerprint: string;
+  patches: Array<ManuscriptConcern & { replacement: string | null; applied?: boolean }>;
+  kept?: ManuscriptConcern[];
+  recheck?: { fingerprint: string; concerns: ManuscriptConcern[]; needsRecheck?: boolean };
+}
+
+export const sameManuscriptExcerpt = (left: ManuscriptExcerpt, right: ManuscriptExcerpt) =>
+  left.chapterId === right.chapterId && left.start === right.start && left.quote === right.quote;
+
+export const manuscriptFindingId = (finding: ManuscriptFinding) => textFingerprint(JSON.stringify([
+  finding.topic, finding.problem, finding.evidence.map(({ chapterId, start, quote }) => [chapterId, start, quote]),
+]));
+
+export function currentManuscriptFindingEvidence(input: Manuscript, finding: ManuscriptFinding): ManuscriptExcerpt[] | undefined {
+  if (!finding.evidence.length) return;
+  const evidence: ManuscriptExcerpt[] = [];
+  for (const excerpt of finding.evidence) {
+    const chapter = input.chapters.find(item => item.id === excerpt.chapterId);
+    if (!chapter || !excerpt.quote) return;
+    let start = excerpt.start;
+    if (chapter.content.slice(start, start + excerpt.quote.length) !== excerpt.quote) {
+      start = chapter.content.indexOf(excerpt.quote);
+      if (start < 0 || chapter.content.indexOf(excerpt.quote, start + 1) !== -1) return;
+    }
+    evidence.push({ ...excerpt, start, order: chapter.order, title: chapter.title });
+  }
+  return evidence;
 }
 
 export interface ChapterImpact {
@@ -94,7 +132,7 @@ export interface ChapterImpactReport {
   };
 }
 
-export type ManuscriptProgress = { phase: 'reading' | 'comparison' | 'audit' | 'impact' | 'recheck'; done: number; total: number };
+export type ManuscriptProgress = { phase: 'reading' | 'comparison' | 'audit' | 'impact' | 'revision' | 'recheck'; done: number; total: number };
 interface RunOptions {
   current: () => Manuscript | undefined;
   signal: AbortSignal;
@@ -164,7 +202,7 @@ function passages(chapters: ManuscriptChapter[], prefix = 'P'): Passage[] {
   });
 }
 
-function batches<T>(items: T[], format: (item: T) => string, limit: number, maxItems: number, chapterId: (item: T) => string): T[][] {
+function batches<T>(items: T[], format: (item: T) => string, limit: number, maxItems: number, chapterId: (item: T) => string, maxChapters = 8): T[][] {
   const result: T[][] = [];
   let batch: T[] = [];
   let length = 0;
@@ -172,7 +210,7 @@ function batches<T>(items: T[], format: (item: T) => string, limit: number, maxI
   for (const item of items) {
     const size = format(item).length + 2;
     const id = chapterId(item);
-    if (batch.length && (length + size > limit || batch.length === maxItems || (chapters.size >= 8 && !chapters.has(id)))) {
+    if (batch.length && (length + size > limit || batch.length === maxItems || (chapters.size >= maxChapters && !chapters.has(id)))) {
       result.push(batch);
       batch = [];
       length = 0;
@@ -256,12 +294,12 @@ export function collectManuscriptFindings(report: ManuscriptReview): ManuscriptF
 }
 
 const uniquePassages = (items: Passage[]) => [...new Map(items.map(item => [item.id, item])).values()];
-const excerptMatches = (passage: Passage, excerpt: ManuscriptExcerpt) =>
-  passage.chapterId === excerpt.chapterId && passage.start === excerpt.start && passage.quote === excerpt.quote;
+const excerptMatches = sameManuscriptExcerpt;
 
-function relatedPassages(chapters: ManuscriptChapter[], sources: Passage[], focus: string): Passage[] {
-  return findPriorChapterEvidence(chapters, focus, []).flatMap(({ chapter, quote }) => {
-    const found = sources.find(passage => passage.chapterId === chapter.id && passage.quote.includes(quote));
+function relatedPassages(chapters: ManuscriptChapter[], sources: Passage[], focus: string, hints: EvidenceHints): Passage[] {
+  return findPriorChapterEvidence(chapters, focus, [], hints).flatMap(({ chapter, offset, quote }) => {
+    const found = sources.find(passage => passage.chapterId === chapter.id &&
+      passage.start < offset + quote.length && passage.start + passage.quote.length > offset);
     return found ? [found] : [];
   });
 }
@@ -274,7 +312,7 @@ interface FindingCase {
   sources: Passage[];
 }
 
-function auditCases(report: ManuscriptReview, written: ManuscriptChapter[], passagesByChapter: Map<string, Passage[]>) {
+function auditCases(report: ManuscriptReview, written: ManuscriptChapter[], passagesByChapter: Map<string, Passage[]>, hints: EvidenceHints) {
   return draftFindings(report).map((finding, index) => {
     const byPosition = [...finding.evidence].sort((a, b) => a.order - b.order || a.start - b.start);
     const last = byPosition[byPosition.length - 1];
@@ -290,7 +328,7 @@ function auditCases(report: ManuscriptReview, written: ManuscriptChapter[], pass
       .flatMap(chapter => (passagesByChapter.get(chapter.id) ?? []).slice(0, 6));
     const focus = finding.problem + '\n' + cited.map(quote => quote.quote).join('\n');
     return { id: 'F' + (index + 1), finding, last, cited,
-      sources: uniquePassages([...cited, ...next, ...relatedPassages(later, after, focus)]) };
+      sources: uniquePassages([...cited, ...next, ...relatedPassages(later, after, focus, hints)]) };
   }).sort((a, b) => a.last.order - b.last.order || a.last.start - b.last.start);
 }
 
@@ -372,6 +410,13 @@ export class ManuscriptReviewer {
   private repo: NarrativeRepository;
   private outputBudget = 12_288;
   constructor(novelId: string) { this.repo = new NarrativeRepository(novelId); }
+
+  private evidenceHints(): EvidenceHints {
+    const { characters, timelineNotes } = this.repo.loadBible();
+    return { characters, timelineNotes, timelineAnchors: this.repo.loadTimelineAnchors(),
+      props: this.repo.loadCustomData('props', []), propEvents: this.repo.loadCustomData('prop-events', []),
+      foreshadowing: this.repo.loadForeshadowing() };
+  }
 
   private async ask<T>(instruction: string, userPrompt: string, parse: (value: Record<string, unknown>, finalAttempt: boolean) => T, signal: AbortSignal): Promise<T> {
     let correction = '';
@@ -462,7 +507,8 @@ export class ManuscriptReviewer {
       group.push(passage);
       passagesByChapter.set(passage.chapterId, group);
     }
-    const cases = auditCases(report, written, passagesByChapter);
+    if (!report.auditHints) save({ ...report, auditHints: this.evidenceHints(), audits: [] });
+    const cases = auditCases(report, written, passagesByChapter, report.auditHints!);
     const groups = batches(cases, item => JSON.stringify(item.finding) + item.sources.map(formatPassage).join('\n'),
       30_000, 16, item => item.last.chapterId);
     for (let index = report.audits?.length ?? 0; index < groups.length; index++) {
@@ -484,6 +530,154 @@ export class ManuscriptReviewer {
     }
     save({ ...report, audits: report.audits ?? [], finishedAt: new Date().toISOString() });
     return report;
+  }
+
+  async reviseFinding(input: Manuscript, finding: ManuscriptFinding, options: RunOptions, recheck = false) {
+    const { signal, current, onProgress } = options;
+    const id = manuscriptFindingId(finding);
+    const read = () => this.repo.loadCustomData<Record<string, ManuscriptRevision>>(MANUSCRIPT_REVISIONS_KEY, {});
+    const previous = read()[id];
+    const fingerprint = manuscriptFingerprint(input);
+    const check = () => {
+      assertCurrent(fingerprint, () => {
+        const latest = current();
+        return latest && manuscriptFingerprint(latest);
+      }, signal);
+      if (JSON.stringify(read()[id]) !== JSON.stringify(previous)) throw new Error('这条修订记录已更新，请重新打开。');
+    };
+    check();
+    const activeRecheck = previous?.recheck?.fingerprint === fingerprint ? previous.recheck : undefined;
+    const remaining = activeRecheck?.concerns.filter(({ target }) =>
+      !previous?.kept?.some(item => sameManuscriptExcerpt(item.target, target)));
+    const followUp = !recheck && !!activeRecheck;
+    if (followUp && !remaining?.length) throw new Error('当前没有待处理的复查意见。');
+    const evidence = currentManuscriptFindingEvidence(input, finding);
+    if (recheck ? !previous?.patches.some(patch => patch.applied) : !followUp && !evidence) {
+      throw new Error('请核对当前正文和审读意见后再运行。');
+    }
+    const sources = passages(input.chapters);
+    const locate = (excerpt: ManuscriptExcerpt) => {
+      const matches = sources.filter(source => source.chapterId === excerpt.chapterId && source.quote === excerpt.quote);
+      return matches.find(source => source.start === excerpt.start) ?? (matches.length === 1 ? matches[0] : undefined);
+    };
+    const relocate = (items: ManuscriptConcern[] = []) => items.flatMap(item => {
+      const target = locate(item.target);
+      return target ? [{ ...item, target }] : [];
+    });
+    const kept = relocate(previous?.kept);
+    const priorConcerns = relocate(previous?.recheck?.concerns);
+    const focus = [finding.problem, finding.suggestion, ...finding.evidence.map(item => item.quote)].join('\n');
+    const context = uniquePassages([
+      ...sources.filter(passage => evidence?.some(excerpt => excerptMatches(passage, excerpt))),
+      ...relatedPassages(input.chapters, sources, focus, this.evidenceHints()),
+    ]).slice(0, 10);
+    const targets = followUp ? sources.filter(source => remaining?.some(item => excerptMatches(source, item.target))) : sources;
+    const groups = batches(targets, formatPassage, INPUT_LIMIT, 160, item => item.chapterId, 30);
+    const patches: ManuscriptRevision['patches'] = [];
+    for (const [done, group] of groups.entries()) {
+      onProgress({ phase: recheck ? 'recheck' : 'revision', done, total: groups.length });
+      const found = await this.ask(
+        (recheck
+          ? '【整稿意见·复查】核对这条原问题是否仍在当前正文出现，及已经采纳的修改是否引入与此问题有关的新矛盾。只报告本批当前正文能证实的残留问题或新增矛盾。已修好的位置与有意悬念不要报为问题。replacement 必须为 null。'
+          : '【整稿意见·拟订修订】只处理指定意见，找出本批正文中与它直接相关且需要修改的片段。保留原有情节、口吻和无关细节，replacement 填完整替换该片段的最小改动。作者意图不明确时填 null 并说明待确认的内容。')
+        + ' 区分叙述事实、原始记录、目击者原话、转述和未核实推测。只要原文明确是未核实的口述或忠实转记，就保留原话，不为统一设定提出改写；描述不同也可能是线索。记录只说某项已经核对、没有声称具体特征时，不用补写。核实过的同一事物在叙述或正式记录中出现冲突才提出修订。'
+        + ' R 编号是只读参考。target 只可填写当前批次允许的 P 编号，且该段原文自身必须含有冲突或待修改的文字。不得把别处的问题归给本批的无关段落。当前批次没有问题就返回 {"patches":[]}。'
+        + ' 每条包含 target、reason 和 replacement。',
+        describe(input) + '\n\n【待处理意见及已采纳改动】\n' + JSON.stringify({
+          problem: finding.problem, suggestion: finding.suggestion, originalEvidence: evidence ?? finding.evidence,
+          remaining: followUp ? remaining : undefined,
+          keptByAuthor: kept.length ? kept.map(({ target }) => target.quote) : undefined,
+          applied: previous?.patches.filter(patch => patch.applied).map(patch => ({
+            chapter: patch.target.order + 1, before: patch.target.quote, after: patch.replacement,
+          })),
+        }) + '\n\n【当前参考上下文】\n' + (groups.length === 1 && !followUp ? '' : context.filter(passage => !group.includes(passage))
+          .map((passage, index) => formatPassage({ ...passage, id: 'R' + (index + 1) })).join('\n\n'))
+          + '\n\n【本批允许的 target】\n' + group.map(passage => passage.id).join('、')
+          + '\n\n【本批当前正文】\n' + group.map(formatPassage).join('\n\n'),
+        value => {
+          const seen = new Set<string>();
+          return list(value.patches, 'patches').map(item => {
+            const patch = object(item);
+            const target = cite(patch.target, group);
+            if (seen.has(target.id)) throw new Error('同一处正文只能有一条修改建议。');
+            seen.add(target.id);
+            const replacement = recheck || patch.replacement === null ? null : text(patch.replacement);
+            if (replacement === target.quote) throw new Error('建议与原文相同，请省略该建议。');
+            return { target, reason: text(patch.reason), replacement };
+          });
+        }, signal,
+      );
+      patches.push(...found);
+      check();
+    }
+    // A model can omit an unchanged, unapproved passage on a later pass.
+    // Keep that exact text visible for the author even when the model omits it.
+    if (recheck && previous) {
+      const reported = new Set(patches.map(({ target }) => JSON.stringify([target.chapterId, target.start])));
+      for (const { target, reason } of [...priorConcerns, ...relocate(previous.patches.filter(patch => !patch.applied && patch.replacement)), ...kept]) {
+        const key = JSON.stringify([target.chapterId, target.start]);
+        if (reported.has(key)) continue;
+        patches.push({ target, reason, replacement: null });
+        reported.add(key);
+      }
+      patches.sort((a, b) => a.target.order - b.target.order || a.target.start - b.target.start);
+    }
+    const next: ManuscriptRevision = recheck && previous
+      ? { ...previous, kept, recheck: { fingerprint, concerns: patches.map(({ target, reason }) => ({ target, reason })) } }
+      : {
+        finding, fingerprint, kept, patches: [...(previous?.patches.filter(patch => patch.applied) ?? []), ...patches],
+        recheck: activeRecheck ?? (previous?.recheck ? { fingerprint, concerns: priorConcerns, needsRecheck: true } : undefined),
+      };
+    if (!this.repo.saveCustomData(MANUSCRIPT_REVISIONS_KEY, { ...read(), [id]: next })) throw new Error('无法保存整稿修订记录。');
+    return next;
+  }
+
+  setConcernKept(input: Manuscript, revision: ManuscriptRevision, target: ManuscriptExcerpt, keep: boolean) {
+    const id = manuscriptFindingId(revision.finding);
+    const stored = this.repo.loadCustomData<Record<string, ManuscriptRevision>>(MANUSCRIPT_REVISIONS_KEY, {});
+    const concern = revision.recheck?.concerns.find(item => sameManuscriptExcerpt(item.target, target));
+    if (!concern || revision.recheck?.fingerprint !== manuscriptFingerprint(input)
+      || JSON.stringify(stored[id]) !== JSON.stringify(revision)) throw new Error('正文或复查记录已改变，请重新复查。');
+    const kept = (revision.kept ?? []).filter(item => !sameManuscriptExcerpt(item.target, target));
+    if (keep) kept.push(concern);
+    if (!this.repo.saveCustomData(MANUSCRIPT_REVISIONS_KEY, { ...stored, [id]: { ...revision, kept } })) {
+      throw new Error('无法保存原文处理决定。');
+    }
+  }
+
+  applyFindingPatch(
+    input: Manuscript, revision: ManuscriptRevision, index: number,
+    saveChapter: (chapterId: string, content: string) => void,
+  ) {
+    const id = manuscriptFindingId(revision.finding);
+    const stored = this.repo.loadCustomData<Record<string, ManuscriptRevision>>(MANUSCRIPT_REVISIONS_KEY, {});
+    const patch = revision.patches[index];
+    if (!patch?.replacement || patch.applied || revision.kept?.some(item => sameManuscriptExcerpt(item.target, patch.target))
+      || revision.fingerprint !== manuscriptFingerprint(input)
+      || JSON.stringify(stored[id]) !== JSON.stringify(revision)) throw new Error('正文或修订清单已改变，请重新核对。');
+    const { target, replacement } = patch;
+    const chapter = input.chapters.find(item => item.id === target.chapterId);
+    const end = target.start + target.quote.length;
+    if (!chapter || chapter.content.slice(target.start, end) !== target.quote) throw new Error('找不到待修订的原文。');
+    const content = chapter.content.slice(0, target.start) + replacement + chapter.content.slice(end);
+    const fingerprint = manuscriptFingerprint({ ...input, chapters: input.chapters.map(item => item.id === chapter.id ? { ...item, content } : item) });
+    const shift = <T extends ManuscriptConcern>(item: T): T => item.target.chapterId === chapter.id && item.target.start >= end
+      ? { ...item, target: { ...item.target, start: item.target.start + replacement.length - target.quote.length } } : item;
+    const patches = revision.patches.map((item, at) => at === index ? { ...item, applied: true } : shift(item));
+    if (!this.repo.saveChapterRevisionBackup(chapter.id, chapter.content, content)) throw new Error('无法保存修订前的正文。');
+    const kept = revision.kept?.map(shift);
+    const recheck = revision.recheck?.fingerprint === revision.fingerprint ? {
+      fingerprint, needsRecheck: true,
+      concerns: revision.recheck.concerns.filter(item => !sameManuscriptExcerpt(item.target, target)).map(shift),
+    } : undefined;
+    const updated = { ...stored, [id]: { ...revision, fingerprint, patches, kept, recheck } };
+    if (!this.repo.saveCustomData(MANUSCRIPT_REVISIONS_KEY, updated)) throw new Error('无法保存整稿修订记录。');
+    try {
+      saveChapter(chapter.id, content);
+    } catch (error) {
+      this.repo.saveCustomData(MANUSCRIPT_REVISIONS_KEY, stored);
+      throw error;
+    }
   }
 
   async checkImpact(input: Manuscript, sourceId: string, before: string, options: RunOptions) {
@@ -571,6 +765,7 @@ export class ManuscriptReviewer {
     check();
     const scope = impactManuscript(input, report.sourceId);
     const sources = passages(scope.chapters);
+    const hints = this.evidenceHints();
     const near = (chapterId: string, start: number) => {
       const parts = sources.filter(passage => passage.chapterId === chapterId);
       const at = parts.findIndex(passage => passage.start + passage.quote.length > start);
@@ -589,7 +784,7 @@ export class ManuscriptReviewer {
       const currentText = uniquePassages([
         ...near(report.sourceId, finding.changed?.start ?? 0),
         ...near(chapter.id, finding.target.start),
-        ...relatedPassages(scope.chapters, sources, focus),
+        ...relatedPassages(scope.chapters, sources, focus, hints),
       ]);
       return [{ id: 'I' + (index + 1), index, chapter, finding, currentText }];
     });

@@ -187,7 +187,10 @@ export function buildWritingContext(
   chapterSections.push(...previous.filter(c => recentIds.has(c.id)).map(formatRecentChapterSection));
   const currentChapter = chapters.find(c => c.order === chapterIndex);
   const evidenceFocus = (focus || currentChapter?.outline || '').slice(0, 6000).normalize('NFKC').toLowerCase();
-  const evidence = findPriorChapterEvidence(previous, evidenceFocus, chapterSections);
+  const evidence = findPriorChapterEvidence(previous, evidenceFocus, chapterSections, {
+    characters: bible.characters, timelineNotes: bible.timelineNotes, props: references.props,
+    propEvents: references.propEvents, foreshadowing: references.foreshadowing,
+  });
   const quotedGraphLinks = getChapterGraphEvidence(previous, memories).flatMap(({ chapter, link, quote }) => {
     if (!link) return [];
     const excerpt = quoteChapterGraphLink(link, quote);

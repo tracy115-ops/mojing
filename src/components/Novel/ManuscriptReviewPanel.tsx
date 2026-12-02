@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Button, Card, Collapse, Empty, List, Progress, Select, Space, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Collapse, Empty, List, Modal, Progress, Select, Space, Tag, Typography } from 'antd';
 import { useTranslation } from '@/i18n';
 import { useProjectStore } from '@/stores/projectStore';
 import { useProviderStore } from '@/stores/providerStore';
 import { NarrativeRepository } from '@/services/novel/narrative-repository';
 import {
-  chapterImpactFingerprint, chapterImpactKey, collectManuscriptFindings, manuscriptFingerprint, MANUSCRIPT_REVIEW_KEY,
-  ManuscriptReviewer, readManuscript, type ChapterImpactReport, type ManuscriptExcerpt, type ManuscriptProgress, type ManuscriptReview,
+  chapterImpactFingerprint, chapterImpactKey, collectManuscriptFindings, currentManuscriptFindingEvidence, manuscriptFingerprint, MANUSCRIPT_REVIEW_KEY,
+  manuscriptFindingId, MANUSCRIPT_REVISIONS_KEY, ManuscriptReviewer, readManuscript, sameManuscriptExcerpt, type ChapterImpactReport,
+  type ManuscriptExcerpt, type ManuscriptFinding, type ManuscriptProgress, type ManuscriptReview, type ManuscriptRevision,
 } from '@/services/novel/manuscript-review';
 
 const { Text } = Typography;
@@ -93,8 +94,20 @@ export function ManuscriptReviewPanel({ novelId, onLocate }: PanelProps) {
   const task = useEditorialTask(novelId);
   const { manuscript, repo, reviewer, running, hasEndpoint } = task;
   const report = useSavedReport<ManuscriptReview>(repo, MANUSCRIPT_REVIEW_KEY);
+  const revisions = useSavedReport<Record<string, ManuscriptRevision>>(repo, MANUSCRIPT_REVISIONS_KEY);
+  const [selectedFinding, setSelectedFinding] = useState<ManuscriptFinding>();
+  const revision = selectedFinding && revisions?.[manuscriptFindingId(selectedFinding)];
+  const fingerprint = manuscript && manuscriptFingerprint(manuscript);
+  const revisionCurrent = !!revision && revision.fingerprint === fingerprint;
+  const recheck = revision?.recheck?.fingerprint === fingerprint ? revision?.recheck : undefined;
+  const isKept = (target: ManuscriptExcerpt) => revision?.kept?.some(item => sameManuscriptExcerpt(item.target, target));
+  const remaining = recheck?.concerns.filter(item => !isKept(item.target)).length ?? 0;
+  const kept = (recheck?.concerns.length ?? 0) - remaining;
+  const approved = revision?.patches.filter(patch => patch.applied).length ?? 0;
   const chapterCount = manuscript?.chapters.filter(chapter => chapter.content.trim()).length ?? 0;
-  const current = Boolean(report && manuscript && report.fingerprint === manuscriptFingerprint(manuscript));
+  const current = !!report && report.fingerprint === fingerprint;
+  const canRegenerate = !!(revision && !revisionCurrent && manuscript && selectedFinding
+    && currentManuscriptFindingEvidence(manuscript, selectedFinding));
   const resumable = current && !report?.finishedAt;
   const legacy = current && !!report?.finishedAt && !report.audits;
   const findings = useMemo(() => report ? collectManuscriptFindings(report) : [], [report]);
@@ -103,6 +116,43 @@ export function ManuscriptReviewPanel({ novelId, onLocate }: PanelProps) {
   const run = () => {
     const input = task.current();
     if (input) void task.run((signal, onProgress) => reviewer.review(input, { current: task.current, signal, onProgress }));
+  };
+  const revise = (recheck = false) => {
+    const input = task.current();
+    if (input && selectedFinding) void task.run((signal, onProgress) =>
+      reviewer.reviseFinding(input, selectedFinding, { current: task.current, signal, onProgress }, recheck));
+  };
+  const apply = (index: number) => {
+    const input = task.current();
+    if (!input || !revision) return;
+    task.setError('');
+    try {
+      reviewer.applyFindingPatch(input, revision, index, (chapterId, content) => {
+        const store = useProjectStore.getState();
+        const changes = { content, wordCount: content.length, status: 'revising' as const };
+        if (store.getStoryNodes(novelId).some(node => node.id === chapterId)) {
+          store.updateStoryNode(novelId, chapterId, changes);
+        } else {
+          store.updateChapter(novelId, chapterId, changes);
+        }
+      });
+    } catch (reason) {
+      task.setError(reason instanceof Error ? reason.message : String(reason));
+    }
+  };
+  const chooseFinding = (finding: ManuscriptFinding) => {
+    task.setError('');
+    setSelectedFinding(finding);
+  };
+  const setKept = (target: ManuscriptExcerpt, keep: boolean) => {
+    const input = task.current();
+    if (!input || !revision) return;
+    task.setError('');
+    try {
+      reviewer.setConcernKept(input, revision, target, keep);
+    } catch (reason) {
+      task.setError(reason instanceof Error ? reason.message : String(reason));
+    }
   };
 
   return <section className="manuscript-review" data-testid="manuscript-review-panel">
@@ -113,6 +163,11 @@ export function ManuscriptReviewPanel({ novelId, onLocate }: PanelProps) {
           {t(legacy ? 'manuscriptReview.auditSaved' : resumable ? 'manuscriptReview.resume' : current ? 'manuscriptReview.again' : 'manuscriptReview.run')}
         </Button>}
       <Text type="secondary">{t('manuscriptReview.scope', { count: chapterCount })}</Text>
+      {!!Object.keys(revisions ?? {}).length && <Select value={selectedFinding && manuscriptFindingId(selectedFinding)}
+        aria-label={t('manuscriptRevision.history')} placeholder={t('manuscriptRevision.history')}
+        disabled={running} popupMatchSelectWidth={false}
+        options={Object.entries(revisions ?? {}).map(([id, entry]) => ({ value: id, label: entry.finding.problem }))}
+        onChange={id => { const entry = revisions?.[id]; if (entry) chooseFinding(entry.finding); }} />}
     </div>
     {running && <ReviewProgress progress={task.progress} />}
     {task.error && <Alert type="error" showIcon message={task.error} />}
@@ -136,6 +191,10 @@ export function ManuscriptReviewPanel({ novelId, onLocate }: PanelProps) {
             <Text strong>{finding.problem}</Text>
             {finding.evidence.map((excerpt, index) => <Evidence key={index} excerpt={excerpt} onLocate={current ? onLocate : undefined} />)}
             <Text>{finding.suggestion}</Text>
+            {(revisions?.[manuscriptFindingId(finding)] || (current && report?.finishedAt && finding.priority !== 'uncertain')) &&
+              <div><Button size="small" disabled={running} onClick={() => chooseFinding(finding)}>
+                {t(revisions?.[manuscriptFindingId(finding)] ? 'manuscriptRevision.open' : 'manuscriptRevision.action')}
+              </Button></div>}
           </div>
         </Card>
       </List.Item>} />
@@ -152,6 +211,66 @@ export function ManuscriptReviewPanel({ novelId, onLocate }: PanelProps) {
           </div>
         </List.Item>} />,
     }]} />}
+    <Modal open={!!selectedFinding} title={t('manuscriptRevision.title')} width={850} footer={null}
+      closable={!running} maskClosable={!running} keyboard={!running}
+      onCancel={() => { setSelectedFinding(undefined); task.setError(''); }}>
+      <div className="manuscript-review" data-testid="manuscript-revision">
+        <Text strong>{selectedFinding?.problem}</Text>
+        <div className="manuscript-review__actions">
+          {running ? <Button size="small" onClick={task.stop}>{t('novel.stopGeneration')}</Button> : <>
+            {((current && !revision) || canRegenerate || remaining > 0) &&
+              <Button size="small" type="primary" disabled={!hasEndpoint} onClick={() => revise()}>
+                {t(remaining ? 'manuscriptRevision.followUp' : canRegenerate ? 'manuscriptRevision.regenerate' : 'manuscriptRevision.generate')}
+              </Button>}
+            {approved > 0 && <Button size="small" type="primary" disabled={!hasEndpoint} onClick={() => revise(true)}>
+              {t('manuscriptRevision.recheck')}
+            </Button>}
+          </>}
+        </div>
+        {running && <ReviewProgress progress={task.progress} />}
+        {task.error && <Alert type="error" showIcon message={task.error} />}
+        {revision && !revisionCurrent && <Alert type="warning" showIcon
+          message={t(canRegenerate || approved ? 'manuscriptRevision.stale' : 'manuscriptRevision.evidenceChanged')} />}
+        {recheck && <>
+          <Alert data-testid="manuscript-revision-result" showIcon
+            type={remaining ? 'warning' : recheck.needsRecheck ? 'info' : 'success'}
+            message={t(kept ? 'manuscriptRevision.reviewState' : remaining ? 'manuscriptRevision.remaining'
+              : recheck.needsRecheck ? 'manuscriptRevision.savedAwaitingRecheck' : 'manuscriptRevision.clear', { count: remaining, kept })} />
+          {!!recheck.concerns.length && <List dataSource={recheck.concerns} pagination={pagination(recheck.concerns.length)}
+            rowKey={item => item.target.chapterId + ':' + item.target.start}
+            renderItem={({ target, reason }) => <List.Item>
+              <Card size="small" className="manuscript-review__patch" data-testid="manuscript-revision-concern">
+                <div className="manuscript-review__card">
+                  {isKept(target) && <div><Tag>{t('manuscriptRevision.kept')}</Tag></div>}
+                  <Text>{reason}</Text>
+                  <Evidence excerpt={target} onLocate={running ? undefined : excerpt => { setSelectedFinding(undefined); onLocate(excerpt); }} />
+                  <div><Button size="small" disabled={running} onClick={() => setKept(target, !isKept(target))}>
+                    {t(isKept(target) ? 'manuscriptRevision.reopen' : 'chapterImpact.keep')}
+                  </Button></div>
+                </div>
+              </Card>
+            </List.Item>} />}
+        </>}
+        {revision && (revision.patches.length ? <List dataSource={revision.patches.map((patch, index) => ({ patch, index }))}
+          pagination={pagination(revision.patches.length)} rowKey="index"
+          renderItem={({ patch, index }) => <List.Item>
+            <Card size="small" data-testid="manuscript-revision-patch" className="manuscript-review__patch">
+              <div className="manuscript-review__card">
+                <Text>{patch.reason}</Text>
+                <div className="story-plan__comparison">
+                  <div><Text type="secondary">{t('chapterImpact.affected')}</Text><Evidence excerpt={patch.target} /></div>
+                  <div><Text type="secondary">{t('chapterImpact.proposed')}</Text>
+                    <div className="manuscript-review__quote">{patch.replacement ?? t('chapterImpact.manual')}</div></div>
+                </div>
+                <div>{patch.applied ? <Tag color="success">{t('chapterImpact.decision.applied')}</Tag>
+                  : isKept(patch.target) ? <Tag>{t('manuscriptRevision.kept')}</Tag>
+                  : revisionCurrent && patch.replacement && <Button size="small" disabled={running}
+                    onClick={() => apply(index)}>{t('chapterImpact.apply')}</Button>}</div>
+              </div>
+            </Card>
+          </List.Item>} /> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('manuscriptRevision.noPatches')} />)}
+      </div>
+    </Modal>
   </section>;
 }
 

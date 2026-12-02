@@ -32,6 +32,7 @@ const suites = [
 const selected = process.argv.find(value => value.startsWith('--only='))?.slice(7).split(',');
 if (selected?.some(id => !suites.some(suite => suite.id === id))) throw new Error('Unknown suite in --only');
 const cases = selected ? suites.filter(suite => selected.includes(suite.id)) : suites;
+const desktopExecutable = resolve(process.argv.find(value => value.startsWith('--exe='))?.slice(6) || 'src-tauri/target/release/mojing.exe');
 const source = await run('git', ['rev-parse', 'HEAD']);
 const sourceChanges = () => run('git', ['diff', 'HEAD', '--', 'src', 'src-tauri', 'public', 'vite.config.ts', 'package.json', 'package-lock.json']);
 const changes = await sourceChanges();
@@ -39,6 +40,10 @@ const report = { result: 'running', coverage: selected ? 'partial' : 'full', tot
 let vite;
 const save = () => writeFile(join(output, 'report.json'), JSON.stringify(report, null, 2));
 try {
+  if (cases.some(suite => suite.kind === 'desktop')) {
+    report.desktopExecutable = desktopExecutable;
+    report.desktopExecutableSHA256 = createHash('sha256').update(await readFile(desktopExecutable)).digest('hex');
+  }
   if (cases.some(suite => suite.kind === 'browser')) {
     const reservation = createServer();
     await new Promise(resolvePort => reservation.listen(0, '127.0.0.1', resolvePort));
@@ -66,6 +71,7 @@ try {
     const start = Date.now();
     const command = suite.kind === 'rust' ? 'cargo' : process.execPath;
     const args = suite.kind === 'rust' ? ['test', '--manifest-path', 'src-tauri/Cargo.toml', '--lib'] : ['--experimental-strip-types', join('scripts', suite.script)];
+    if (suite.kind === 'desktop') args.push(desktopExecutable);
     const timeout = { native: 600000, 'release-e2e': 600000, 'studio-ui-e2e': 360000 }[suite.id] ?? 240000;
     const result = await run(command, args, { timeout, env: { ...process.env, MOJING_SMOKE_URL: report.appUrl, MOJING_E2E_ARTIFACT_DIR: suiteOutput, MOJING_UI_OVERVIEW_SCREENSHOT: join(suiteOutput, 'overview.png'), MOJING_UI_SCREENSHOT: join(suiteOutput, 'shots.png'), MOJING_UI_HANDOFF_SCREENSHOT: join(suiteOutput, 'handoff.png'), MOJING_UI_TIMELINE_SCREENSHOT: join(suiteOutput, 'timeline.png'), MOJING_UI_FAILURE_SCREENSHOT: join(suiteOutput, 'failure.png') } });
     await writeFile(join(suiteOutput, 'stdout.log'), result.stdout);

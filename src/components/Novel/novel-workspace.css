@@ -372,6 +372,12 @@
   text-align: start;
 }
 
+.manuscript-review__patch {
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .manuscript-review__quote {
   margin: 0;
   padding: 6px 8px;

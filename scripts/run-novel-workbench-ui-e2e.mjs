@@ -27,6 +27,8 @@ let interruptManuscript = true;
 let truncateManuscript = true;
 let invalidManuscriptCitation = true;
 let prematureCoveredDecision = true;
+let invalidRevisionCitation = true;
+let omitFollowUpPatch = false;
 const ledgerBefore = '林岚把回执编号抄进蓝色档案册。';
 const ledgerAfter = '林岚把回执编号抄进绿色档案册。';
 const applicationPlan = '林岚想，下班就把申请交到值班台。';
@@ -83,6 +85,21 @@ app.onEvent(event => {
         field: 'description', paragraphId: user.includes('上次审读无法定位修改') ? 'C1' : 'C99',
         referenceId: reference[1], reason: '周日无法调阅，档案室仅在工作日开放。', replacement: '[C1]\n' + revisedArchiveVisit,
       }] : [] };
+    } else if (system.includes('【整稿意见·')) {
+      const recheck = system.includes('【整稿意见·复查】');
+      const prompt = body.messages[1].content;
+      const group = readPassages(prompt.split('【本批当前正文】\n')[1]);
+      const revisionInput = JSON.parse(prompt.split('【待处理意见及已采纳改动】\n')[1].split('\n\n【当前参考上下文】')[0]);
+      assert.ok(!/\[P\d+\]/.test(prompt.split('【当前参考上下文】')[1].split('【本批允许的 target】')[0]));
+      content = { patches: group.flatMap(({ id, quote }) => {
+        const index = affectedPassages.indexOf(quote);
+        if (index < 0 || (index === 2 && (recheck || (revisionInput.remaining && omitFollowUpPatch)))) return [];
+        return [{ target: id, reason: '沿用同一本档案册的旧颜色。', replacement: recheck ? null : correctedPassages[index] }];
+      }) };
+      if (recheck && invalidRevisionCitation) {
+        invalidRevisionCitation = false;
+        content.patches = [{ target: 'R1', reason: '引用了只读参考。', replacement: null }];
+      }
     } else if (system.includes('【整稿审读·正文】')) {
       const prose = body.messages[1].content.split('【本批待审正文】\n')[1];
       if (truncateManuscript) {
@@ -961,6 +978,86 @@ try {
   await app.click('button[aria-label="关闭"]:has(.anticon-close)');
   check('Manuscript review resumes a saved batch after provider failure, checks both batches together, rejects fabricated citations and locates the actual passage without changing prose');
   check('The final review merges repeated issues, sorts priorities and hides an answered issue only after verifying a later cited passage');
+
+  const issueModal = '[data-testid=manuscript-revision]';
+  const issueState = 'Object.values(' + stored('manuscript-revisions') + '||{})[0]';
+  await app.textButton('处理这条意见', manuscriptPanel);
+  await app.textButton('生成修订建议', issueModal);
+  await app.waitFor(issueState + '?.patches.length===3', 'three located manuscript patches', 60000);
+  assert.deepEqual(await app.evaluate(projectExpr + '.metadata.storyNodes'), originalNodes, 'drafting proposals does not write prose');
+  await app.waitFor(`document.querySelectorAll('${issueModal} [data-testid=manuscript-revision-patch]').length===3`, 'three before/after previews');
+  const initialRevision = await app.evaluate(issueState);
+  const sourceExcerpt = initialRevision.finding.evidence.find(excerpt => excerpt.chapterId === 'chapter-0');
+  assert.ok(sourceExcerpt);
+  const sourceBody = originalNodes.find(node => node.id === sourceExcerpt.chapterId).content;
+  const saveSource = content => app.evaluate(`(async()=>{const {useProjectStore}=await import('/src/stores/projectStore.ts');
+    useProjectStore.getState().updateStoryNode(${JSON.stringify(novelId)},'chapter-0',${JSON.stringify({ content, wordCount: content.length })});})()`);
+  const buttonVisible = label => `[...document.querySelectorAll('${issueModal} button')].some(el=>el.textContent.trim()===${JSON.stringify(label)})`;
+  await saveSource(sourceBody.replace(sourceExcerpt.quote, '作者已重写该段。'));
+  await app.waitFor(`document.querySelector('${issueModal} .ant-alert-warning')?.innerText.includes('引用的原文已变化')`, 'changed evidence requires a fresh review');
+  assert.equal(await app.evaluate(buttonVisible('根据当前正文重新生成')), false);
+  assert.equal(await app.evaluate(buttonVisible('采纳此处修订')), false);
+  const prefixEdit = '她在门口停了一步。\n\n';
+  await saveSource(prefixEdit + sourceBody);
+  await app.waitFor(buttonVisible('根据当前正文重新生成'), 'stale preview can use the relocated original evidence');
+  assert.equal(await app.evaluate(buttonVisible('采纳此处修订')), false);
+  const beforeApproval = await app.evaluate(projectExpr + '.metadata.storyNodes');
+  const beforeRedraft = requests.length;
+  await app.textButton('根据当前正文重新生成', issueModal);
+  await app.waitFor(issueState + '.fingerprint!==' + JSON.stringify(initialRevision.fingerprint), 'regenerated from the saved manuscript', 60000);
+  const redraft = requests.slice(beforeRedraft).find(req => req.messages[0].content.includes('【整稿意见·拟订修订】'));
+  const redraftInput = JSON.parse(redraft.messages[1].content.split('【待处理意见及已采纳改动】\n')[1].split('\n\n【当前参考上下文】')[0]);
+  assert.equal(redraftInput.originalEvidence.find(item => item.chapterId === 'chapter-0').start, sourceExcerpt.start + prefixEdit.length);
+  assert.deepEqual(await app.evaluate(projectExpr + '.metadata.storyNodes'), beforeApproval);
+  await app.textButton('采纳此处修订', issueModal);
+  await app.waitFor(issueState + '.patches.some(p=>p.applied)', 'saved approval');
+  const afterIssue = await app.evaluate(projectExpr + '.metadata.storyNodes');
+  const expectedIssue = beforeApproval.find(node => node.content?.includes(affectedPassages[0]));
+  assert.deepEqual(afterIssue.map(({ id, content }) => ({ id, content })), beforeApproval.map(({ id, content }) => ({
+    id, content: id === expectedIssue.id ? content.replace(affectedPassages[0], correctedPassages[0]) : content,
+  })));
+  await app.textButton('复查本条意见', issueModal);
+  await app.waitFor(issueState + '?.recheck?.concerns.length===2', 'recheck identifies two unapplied passages', 60000);
+  assert.ok(requests.some(req => req.messages[0].content.includes('【整稿意见·复查】') && req.messages[1].content.includes('段落编号 "R1" 无法定位')));
+  assert.deepEqual(await app.evaluate(projectExpr + '.metadata.storyNodes'), afterIssue);
+  await shot('manuscript-revision');
+  const concern = issueModal + ' [data-testid=manuscript-revision-concern]';
+  await app.textButton('保留此处原文', concern);
+  await app.waitFor(issueState + '?.kept.length===1', 'first author decision persisted');
+  assert.deepEqual(await app.evaluate(projectExpr + '.metadata.storyNodes'), afterIssue);
+  await app.click('.ant-modal:has([data-testid=manuscript-revision]) .ant-modal-close');
+  await app.waitFor(`!document.querySelector('${issueModal}')?.getClientRects().length`, 'revision panel closes');
+  await app.textButton('查看修订', manuscriptPanel);
+  await app.waitFor(`document.querySelector('${issueModal} [data-testid=manuscript-revision-result]')?.innerText.includes('1 处待核对，1 处已决定保留原文')`, 'saved decision visible after reopening');
+  const listed = await app.evaluate(issueState + '.recheck');
+  omitFollowUpPatch = true;
+  await app.textButton('生成剩余修订', issueModal);
+  await app.waitFor(issueState + '?.patches.length===1', 'model omits the remaining passage', 60000);
+  assert.deepEqual(await app.evaluate(issueState + '.recheck'), listed, 'the omitted concern stays visible and kept decisions stay recorded');
+  await app.waitFor(`[...document.querySelectorAll('${concern}')].some(el=>el.innerText.includes(${JSON.stringify(affectedPassages[2])}))`, 'omitted concern remains on screen');
+  omitFollowUpPatch = false;
+  await app.textButton('生成剩余修订', issueModal);
+  await app.waitFor(issueState + '?.patches.length===2', 'repeat drafts only the unprotected concern', 60000);
+  assert.deepEqual(await app.evaluate(issueState + '.patches.map(p=>p.target.quote)'), [affectedPassages[0], affectedPassages[2]]);
+  assert.deepEqual(await app.evaluate(projectExpr + '.metadata.storyNodes'), afterIssue);
+  assert.equal(await app.evaluate(issueState + '.kept.length'), 1);
+  await app.textButton('恢复待核对', concern);
+  await app.waitFor(issueState + '?.kept.length===0', 'author can reopen a kept concern');
+  await app.textButton('生成剩余修订', issueModal);
+  await app.waitFor(issueState + '?.patches.length===3 && ' + issueState + '?.recheck.concerns.length===2', 'follow-up keeps approved history and both concerns', 60000);
+  assert.equal(await app.evaluate(issueState + '.patches.filter(p=>p.applied).length'), 1);
+  for (let count = 2; count <= 3; count++) {
+    await app.textButton('采纳此处修订', issueModal);
+    await app.waitFor(issueState + '.patches.filter(p=>p.applied).length===' + count
+      + ' && ' + issueState + '.recheck.needsRecheck && ' + issueState + '.recheck.concerns.length===' + (3 - count), 'keep the other concerns after applying');
+  }
+  await app.waitFor(`document.querySelector('${issueModal} [data-testid=manuscript-revision-result]')?.innerText.includes('待复查')`, 'saved edits are marked for recheck');
+  await app.textButton('复查本条意见', issueModal);
+  await app.waitFor(issueState + '?.recheck?.concerns.length===0 && !' + issueState + '.recheck.needsRecheck', 'final recheck confirms the repaired passages', 60000);
+  await app.click('.ant-modal:has([data-testid=manuscript-revision]) .ant-modal-close');
+  await app.evaluate(`(async()=>{const {useProjectStore}=await import('/src/stores/projectStore.ts');useProjectStore.getState().setStoryNodes(${JSON.stringify(novelId)},${JSON.stringify(originalNodes)});})()`);
+  check('A manuscript finding drafts exact local edits, writes only the approved passage, and rechecks remaining occurrences');
+  check('Stale manuscript proposals regenerate from re-located evidence, and partial or empty batches keep unresolved and kept decisions on screen');
 
   await open('quality', 'chapterReview');
   await choose(pane + ' .ant-select input', '第1章 · 作者章节1');

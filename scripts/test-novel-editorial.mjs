@@ -3,10 +3,27 @@ import { buildWritingContext, getChapterGraphEvidence, getNovelChapters, textFin
 import { EDITORIAL_DIMENSIONS, parseEditorialAssessment, needsEditorialRevision, applyEditorialEdits, parseEditorialEdits, labelEditorialParagraphs, parseOutlineAssessment, resolveEditorialCitation, resolveEditorialParagraph, isReviewCurrent } from '../src/services/novel/editorial-review.ts';
 import { getDueForeshadowing, lastWrittenChapter } from '../src/services/novel/workbench-state.ts';
 import { ContextBudgetAllocator } from '../src/services/novel/context-budget.ts';
+import { findPriorChapterEvidence } from '../src/services/novel/prior-chapter-evidence.ts';
 
 const source = { title: '末班车之后', description: '包里只有一张日期为明天的车票，禁止超自然。', genre: 'mystery', style: '克制现实叙事' };
 const bible = { novelId: 'test', characters: [], locations: [], worldSettings: [], styleNotes: [], timelineNotes: [{ id: 'plot-outline', event: '规划：交还失物' }] };
 const chapter = (order, content, outline = '') => ({ id: 'c' + order, order, title: '章' + order, content, outline, wordCount: content.length, status: 'drafting' });
+const distant = [
+  chapter(3, '  夜鹭独自守在外堤，直到雨停。'),
+  chapter(6, '账页搁进夹墙深处，谁也没再问。'),
+  chapter(9, '警铃响了三轮，东堤的闸门慢慢合拢。'),
+  chapter(11, '撬开暗格后，铜花纹章滚落在地上。'),
+  chapter(13, '码头的海鸥飞向已经平静的水面。'),
+];
+const evidence = findPriorChapterEvidence(distant, '许澄、青铜印信、06:40 撤离通告、旧城失踪案的信物', [], {
+  characters: [{ name: '许澄', aliases: ['夜鹭'] }],
+  props: [{ id: 'ledger', name: '青铜印信', aliases: [] }],
+  propEvents: [{ propId: 'ledger', chapterNumber: 6, description: '账页搁进夹墙深处' }],
+  timelineAnchors: [{ chapter: 9, inStoryTime: '06:40', events: ['警铃响了三轮，东堤的闸门合拢'] }],
+  foreshadowing: [{ plantedInChapter: 13, resolvedInChapter: 11, description: '旧城失踪案的信物是暗格里的铜花纹章' }],
+});
+assert.deepEqual(evidence.map(item => item.chapter.order), [3, 6, 9, 11]);
+assert.ok(evidence.every(item => item.chapter.content.slice(item.offset, item.offset + item.quote.length) === item.quote));
 const chapters = [chapter(2, '未来章节的秘密不能提前泄漏。'), chapter(0, '林岚把车票交给保安登记。' + '雨夜收车。'.repeat(150)), chapter(1, '林岚仍在值班室等监控，车票由保安保管。', '计划拿回车票但尚未发生')];
 const context = buildWritingContext(source, bible, chapters, 2);
 assert.ok(context.includes('林岚把车票交给保安登记。'), 'retain decisive facts before the last 500 characters');

@@ -1,6 +1,6 @@
 {
   "productName": "MoJing",
-  "version": "0.3.19",
+  "version": "0.3.20",
   "identifier": "com.mojing.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
