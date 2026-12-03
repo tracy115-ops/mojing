@@ -10,14 +10,14 @@ on:
       - '.github/workflows/release.yml'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-tauri:
     runs-on: ${{ matrix.platform }}
-    permissions:
-      contents: write
     env:
-      MOJING_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
-      MOJING_VALIDATION_BUNDLES: |
+      MOJING_BUNDLE_PATHS: |
         src-tauri/target/**/release/bundle/nsis/*-setup.exe
         src-tauri/target/**/release/bundle/appimage/*.AppImage
         src-tauri/target/**/release/bundle/deb/*.deb
@@ -58,16 +58,94 @@ jobs:
 
       - name: Build Tauri bundles
         uses: tauri-apps/tauri-action@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ env.MOJING_RELEASE_TAG }}
-          releaseName: ${{ env.MOJING_RELEASE_TAG && format('MoJing {0}', env.MOJING_RELEASE_TAG) || '' }}
-          releaseBody: |
-            ### 📦 MoJing ${{ env.MOJING_RELEASE_TAG }} 安装包说明
+          args: ${{ matrix.args }}
+
+      - name: Upload bundles
+        id: upload-bundles
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with:
+          name: mojing-${{ matrix.platform }}
+          path: ${{ env.MOJING_BUNDLE_PATHS }}
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Retry bundle upload
+        if: steps.upload-bundles.outcome == 'failure'
+        uses: actions/upload-artifact@v6
+        with:
+          name: mojing-${{ matrix.platform }}
+          path: ${{ env.MOJING_BUNDLE_PATHS }}
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  release:
+    name: Verify and publish release packages
+    needs: build-tauri
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    concurrency:
+      group: mojing-release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download all platform bundles
+        uses: actions/download-artifact@v7
+        with:
+          pattern: mojing-*
+          path: ${{ runner.temp }}/mojing-bundles
+
+      - name: Verify release packages
+        shell: bash
+        run: |
+          product=$(jq -er '.productName' src-tauri/tauri.conf.json)
+          version=$(jq -er '.version' src-tauri/tauri.conf.json)
+          prefix="${product}_${version}"
+          release_dir="$RUNNER_TEMP/mojing-release"
+          mkdir -p "$release_dir"
+
+          collect_package() {
+            local platform="$1" source_name="$2" output_name="$3"
+            local source_dir="$RUNNER_TEMP/mojing-bundles/mojing-$platform"
+            local -a matches=()
+            mapfile -d '' -t matches < <(find "$source_dir" -type f -name "$source_name" -print0)
+            if (( ${#matches[@]} != 1 )) || [[ ! -s ${matches[0]} ]]; then
+              printf 'Expected one non-empty %s from %s.\n' "$source_name" "$platform" >&2
+              return 1
+            fi
+            cp -- "${matches[0]}" "$release_dir/$output_name"
+          }
+
+          collect_package windows-latest "${prefix}_x64-setup.exe" "${prefix}_x64-setup.exe"
+          collect_package ubuntu-22.04 "${prefix}_amd64.AppImage" "${prefix}_amd64.AppImage"
+          collect_package ubuntu-22.04 "${prefix}_amd64.deb" "${prefix}_amd64.deb"
+          collect_package macos-15-intel "${prefix}_universal.dmg" "${prefix}_universal.dmg"
+          collect_package macos-15-intel "${product}.app.tar.gz" "${prefix}_universal.app.tar.gz"
+
+          {
+            printf '### MoJing %s 安装包 SHA-256\n\n```text\n' "$version"
+            (cd "$release_dir" && sha256sum -- *)
+            printf '```\n'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MOJING_RELEASE_TAG: ${{ github.ref_name }}
+          MOJING_RELEASE_NOTES: |
+            ### 📦 MoJing ${{ github.ref_name }} 安装包说明
 
             #### 💻 Windows
-            下载 `x64-setup.exe` 或 `.msi` 直接双击安装。
+            下载 `x64-setup.exe` 双击安装。
 
             #### 🍎 macOS (支持 M 芯片全系列 + Intel 芯片 Mac)
             下载 `.dmg` 文件安装。若提示“已损坏 / 无法验证开发者”，请选择以下任一方式解锁：
@@ -77,27 +155,26 @@ jobs:
             #### 🐧 Linux
             下载 `.AppImage` 文件，赋予执行权限后运行：
             `chmod +x *.AppImage && ./*.AppImage`
-          releaseDraft: false
-          prerelease: false
-          args: ${{ matrix.args }}
-
-      - name: Upload validation bundles
-        if: env.MOJING_RELEASE_TAG == ''
-        id: upload-bundles
-        continue-on-error: true
-        uses: actions/upload-artifact@v6
-        with:
-          name: mojing-${{ matrix.platform }}
-          path: ${{ env.MOJING_VALIDATION_BUNDLES }}
-          if-no-files-found: error
-          compression-level: 0
-
-      - name: Retry validation bundle upload
-        if: steps.upload-bundles.outcome == 'failure'
-        uses: actions/upload-artifact@v6
-        with:
-          name: mojing-${{ matrix.platform }}
-          path: ${{ env.MOJING_VALIDATION_BUNDLES }}
-          if-no-files-found: error
-          compression-level: 0
-          overwrite: true
+        run: |
+          packages=("$RUNNER_TEMP/mojing-release"/*)
+          if ! existing_release=$(gh release view "$MOJING_RELEASE_TAG" --json isDraft,assets 2>/dev/null); then
+            notes_file="$RUNNER_TEMP/mojing-release-notes.md"
+            printf '%s\n' "$MOJING_RELEASE_NOTES" > "$notes_file"
+            gh release create "$MOJING_RELEASE_TAG" "${packages[@]}" --verify-tag \
+              --title "MoJing $MOJING_RELEASE_TAG" --notes-file "$notes_file"
+          elif [[ $(jq -r '.isDraft' <<< "$existing_release") == true ]]; then
+            gh release upload "$MOJING_RELEASE_TAG" "${packages[@]}" --clobber
+            gh release edit "$MOJING_RELEASE_TAG" --draft=false
+          else
+            missing_packages=()
+            for package in "${packages[@]}"; do
+              if ! jq -e --arg name "${package##*/}" \
+                '.assets | any(.name == $name and .state == "uploaded" and .size > 0)' \
+                <<< "$existing_release" > /dev/null; then
+                missing_packages+=("$package")
+              fi
+            done
+            if (( ${#missing_packages[@]} > 0 )); then
+              gh release upload "$MOJING_RELEASE_TAG" "${missing_packages[@]}" --clobber
+            fi
+          fi
