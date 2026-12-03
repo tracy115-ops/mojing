@@ -2,8 +2,12 @@ name: release
 
 on:
   push:
+    branches:
+      - master
     tags:
       - 'v*'
+    paths:
+      - '.github/workflows/release.yml'
   workflow_dispatch:
 
 jobs:
@@ -11,11 +15,13 @@ jobs:
     runs-on: ${{ matrix.platform }}
     permissions:
       contents: write
+    env:
+      MOJING_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          - platform: macos-15-intel
             args: '--target universal-apple-darwin'
           - platform: ubuntu-22.04
             args: ''
@@ -33,7 +39,7 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - name: Install Linux system deps
         if: matrix.platform == 'ubuntu-22.04'
@@ -44,15 +50,16 @@ jobs:
       - name: Install frontend deps
         run: npm ci
 
-      - name: Build & publish Tauri app
+      - name: Build and upload Tauri bundles
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: 'MoJing ${{ github.ref_name }}'
+          tagName: ${{ env.MOJING_RELEASE_TAG }}
+          releaseName: ${{ env.MOJING_RELEASE_TAG && format('MoJing {0}', env.MOJING_RELEASE_TAG) || '' }}
+          uploadWorkflowArtifacts: ${{ env.MOJING_RELEASE_TAG == '' }}
           releaseBody: |
-            ### 📦 MoJing ${{ github.ref_name }} 安装包说明
+            ### 📦 MoJing ${{ env.MOJING_RELEASE_TAG }} 安装包说明
 
             #### 💻 Windows
             下载 `x64-setup.exe` 或 `.msi` 直接双击安装。
